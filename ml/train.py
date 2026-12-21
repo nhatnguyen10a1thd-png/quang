@@ -1,75 +1,160 @@
-# train.py - huan luyen Logistic Regression tu data.csv va xuat color_model.h cho ESP32
-# Chay: python train.py            -> tao color_model.h trong thu muc hien tai
-#       python train.py ../src/color_model.h
+# python ml/train.py  ->  src/color_model.h
+from pathlib import Path
 import sys
+
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import f1_score
+from sklearn.neighbors import KNeighborsClassifier
 from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import make_pipeline
-from sklearn.model_selection import train_test_split, cross_val_score
-from sklearn.metrics import classification_report, confusion_matrix
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "color_model.h"
-
-df = pd.read_csv("data.csv", header=None, names=["label", "r", "g", "b", "c"])
-df = df[(df[["r", "g", "b", "c"]] < 30000).all(axis=1)]   # bo mau bi het thoi gian cho
-
-counts = df.label.value_counts()
-print("So mau moi lop:\n", counts, "\n")
-if counts.min() < 30:
-    print("CANH BAO: co lop duoi 30 mau, nen thu them.")
-if "nen" not in counts:
-    print("CANH BAO: khong co lop 'nen' -> firmware khong phat hien duoc vat duoi cam bien mau bang ML.")
-if len(counts) < 2:
-    sys.exit("Can it nhat 2 lop.")
+K = 5
+OBJ_CLEAR_DELTA = 0.08
+# D5 toi da cua mau validation dung la 0.0782. Ngoai vung nay can tach ro lop ke canh.
+CORE_DIST = 0.08
+RIVAL_RATIO = 0.40
+CLEAR_MARGIN = 3  # us, dao dong do khi bang tai chay
+RADIUS = {"do": 0.35, "xanhla": 0.35, "xanhduong": 0.35, "vang": 0.40, "nen": 0.05}
+RGB = ["r", "g", "b"]
 
 
-def features(r, g, b, c):
-    # PHAI giong het ham predictColor() trong firmware
-    r, g, b, c = [np.maximum(np.asarray(v, dtype=float), 1.0) for v in (r, g, b, c)]
-    return np.column_stack([c / r, c / g, c / b, np.log(c)])
+def split(df):
+    # Nhu notebook: giu nguyen nhom RGB, xao tron rieng tung nhan voi seed 42.
+    groups = df.groupby(RGB, sort=False).ngroup()
+    if df.label.groupby(groups).nunique().max() > 1:
+        raise ValueError("Cung bo RGB co nhieu nhan, kiem tra lai du lieu.")
+    # collect.py ghi 100 dong/vong, ke ca khi chi thu rieng mau cam.
+    runs = df.groupby("label").cumcount() // 100
+    part = pd.Series("train", index=df.index)
+    for label, ids in groups.groupby(df.label):
+        table = pd.crosstab(ids, runs.loc[ids.index])
+        sizes = table.sum(axis=1).to_numpy()
+        target = int(len(ids) * 0.15)
+        if len(table) < 3 or target < 1:
+            raise ValueError(f"Qua it mau/nhom RGB cho {label}")
+        rng = np.random.default_rng(42)
+        # Voi du lieu thu them, chon moc gan 15% nhat neu nhom khong the chia dung.
+        best_error = np.inf
+        for _ in range(10000):
+            order = rng.permutation(len(table))
+            total = sizes[order].cumsum()
+            i = np.abs(total[:-2] - target).argmin() + 1
+            j = i + np.abs(total[i:-1] - total[i-1] - target).argmin() + 1
+            error = abs(total[i-1] - target) + abs(total[j-1] - total[i-1] - target)
+            if error > best_error:
+                continue
+            val, test = table.iloc[order[:i]], table.iloc[order[i:j]]
+            if table.shape[1] == 3 and len(ids) == 300:
+                if not all(t.sum().between(5, 25).all() for t in (val, test)):
+                    continue
+            best_error, val_ids, test_ids = error, val.index, test.index
+            if error == 0:
+                break
+        if not np.isfinite(best_error):
+            raise ValueError(f"Khong chia duoc nhom RGB cho {label}. Kiem tra cac vong do.")
+        part.loc[groups.isin(val_ids)] = "val"
+        part.loc[groups.isin(test_ids)] = "test"
+    assert part.groupby(groups).nunique().max() == 1
+    return part
 
 
-X = features(df.r, df.g, df.b, df.c)
-y = df.label.values
-
-# Danh gia
-Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.25, stratify=y, random_state=0)
-model = make_pipeline(StandardScaler(), LogisticRegression(C=10, max_iter=5000))
-model.fit(Xtr, ytr)
-pred = model.predict(Xte)
-print(classification_report(yte, pred))
-print("Ma tran nham lan (hang = that, cot = doan):")
-print(model.classes_)
-print(confusion_matrix(yte, pred, labels=model.classes_))
-cv = cross_val_score(make_pipeline(StandardScaler(), LogisticRegression(C=10, max_iter=5000)), X, y, cv=5)
-print(f"\nCross-validation 5 lan: {cv.mean():.3f} +/- {cv.std():.3f}\n")
-
-# Huan luyen lai tren toan bo du lieu de xuat
-sc = StandardScaler().fit(X)
-clf = LogisticRegression(C=10, max_iter=5000).fit(sc.transform(X), y)
-classes = list(clf.classes_)
-coef, bias = clf.coef_, clf.intercept_
-if len(classes) == 2:                       # sklearn chi tra 1 hang cho 2 lop
-    coef = np.vstack([-coef[0], coef[0]])
-    bias = np.array([-bias[0], bias[0]])
+def floats(values):
+    return ", ".join(f"{x:.8e}f" for x in values)
 
 
-def arr(a):
-    return ", ".join(f"{v:.8g}f" for v in np.ravel(a))
+def accept_color(query, train, y, pred, d5, agree, limits, c, bounds, nen):
+    keep = agree & (pred != nen) & (d5 <= limits[pred]) & (c >= bounds[0]) & (c <= bounds[1])
+    for i in np.flatnonzero(keep & (d5 > CORE_DIST)):
+        rival = np.linalg.norm(train[y != pred[i]] - query[i], axis=1).min()
+        keep[i] = d5[i] <= RIVAL_RATIO * rival
+    return keep
 
 
-with open(OUT, "w") as f:
-    f.write("#pragma once\n")
-    f.write(f"const int NCLS = {len(classes)};\n")
-    f.write("const char* CLS_NAME[NCLS] = {" + ", ".join(f'"{c}"' for c in classes) + "};\n")
-    f.write(f"const float MEAN[4]  = {{{arr(sc.mean_)}}};\n")
-    f.write(f"const float SCALE[4] = {{{arr(sc.scale_)}}};\n")
-    f.write("const float W[NCLS][4] = {\n")
-    for row in coef:
-        f.write(f"  {{{arr(row)}}},\n")
-    f.write("};\n")
-    f.write(f"const float BIAS[NCLS] = {{{arr(bias)}}};\n")
-print(f"Da ghi {OUT} ({len(classes)} lop: {classes})")
-print("Buoc tiep: chep file vao src/ canh main.cpp, build va upload lai.")
+def export(out, scaler, classes, train, labels, clear, limits, background):
+    # RGB trung nhau van bo phieu theo so lan xuat hien (toi da K).
+    points, index, inverse, counts = np.unique(
+        train, axis=0, return_index=True, return_inverse=True, return_counts=True
+    )
+    if not np.array_equal(labels, labels[index][inverse.ravel()]):
+        raise ValueError("Trung ty le RGB giua cac nhan. Kiem tra lai mau.")
+    with open(out, "w", encoding="utf-8") as f:
+        print("// Generated by ml/train.py", "#pragma once", "#include <stdint.h>", sep="\n", file=f)
+        print(f"constexpr int NCLS = {len(classes)}, KNN_K = {K};", file=f)
+        names = ", ".join(f'"{c}"' for c in classes)
+        print(f"constexpr const char* CLS_NAME[NCLS] = {{{names}}};", file=f)
+        print(f"constexpr float MEAN[3] = {{{floats(scaler.mean_)}}};", file=f)
+        print(f"constexpr float SCALE[3] = {{{floats(scaler.scale_)}}};", file=f)
+        print(f"constexpr float MAX_DIST[NCLS] = {{{floats(limits)}}};", file=f)
+        print(f"constexpr float CORE_DIST = {CORE_DIST}f, RIVAL_RATIO = {RIVAL_RATIO}f;", file=f)
+        print(f"constexpr int CLEAR_MIN = {clear[0]}, CLEAR_MAX = {clear[1]};", file=f)
+        print(f"constexpr float CLEAR_BACKGROUND = {background:.1f}f;", file=f)
+        print(f"constexpr float OBJ_CLEAR_DELTA = {OBJ_CLEAR_DELTA}f;", file=f)
+        print("struct ColorPoint { float z[3]; uint8_t label, count; };", file=f)
+        print("constexpr ColorPoint POINTS[] = {", file=f)
+        for row, i, count in zip(points, index, counts):
+            print(f"  {{{{{floats(row)}}}, {labels[i]}, {min(K, count)}}},", file=f)
+        print("};", file=f)
+    print(f"Da ghi {out} ({len(points)} diem, {len(train)} luot train).")
+
+
+def main():
+    df = pd.read_csv(Path(__file__).with_name("data.csv"), header=None, names=["label", *RGB, "c"])
+    raw = df[RGB + ["c"]]
+    df = df[(raw.gt(0) & raw.lt(30000)).all(axis=1)].reset_index(drop=True)
+    if set(df.label) - {"cam"} != set(RADIUS):
+        raise ValueError(f"Can cac nhan {list(RADIUS)} va tuy chon 'cam'.")
+    if "cam" not in df.label.values:
+        print("CHUA CO MAU CAM. Mo hinh chi nhan 4 mau va nen. Thu them bang ml/collect.py cam.")
+    part = split(df)
+    print(pd.crosstab(df.label, part)[["train", "val", "test"]])
+    train = part == "train"
+    inv = 1.0 / df[RGB].to_numpy()
+    ratios = inv / inv.sum(axis=1, keepdims=True)
+    scaler = StandardScaler().fit(ratios[train])
+    z = scaler.transform(ratios)
+    classes, labels = np.unique(df.label, return_inverse=True)
+    y = labels[train]
+    if np.bincount(y, minlength=len(classes)).min() < K:
+        raise ValueError(f"Can it nhat {K} mau train moi nhan. Hay thu them du lieu.")
+    train_z = z[train]
+    model = KNeighborsClassifier(n_neighbors=K, weights="uniform", p=2).fit(train_z, y)
+    clear = df.loc[train & (df.label != "nen"), "c"]
+    bounds = (max(1, int(clear.min()) - CLEAR_MARGIN), int(clear.max()) + CLEAR_MARGIN)
+    background = df.loc[train & (df.label == "nen"), "c"].median()
+    nen = np.flatnonzero(classes == "nen")[0]
+    limits = np.array([RADIUS.get(c, 0.0) for c in classes])
+    for name in ("val", "test"):
+        mask = part == name
+        pred = model.predict(z[mask])
+        distances, indices = model.kneighbors(z[mask])
+        correct = pred == labels[mask]
+        agree = (y[indices] == pred[:, None]).all(axis=1)
+        if name == "val" and "cam" in classes:
+            cam = np.flatnonzero(classes == "cam")[0]
+            # Hieu chinh tren validation, giu nguyen nguong khi cham test.
+            d5 = distances[correct & agree & (pred == cam), -1]
+            radius = np.quantile(d5, 0.95) if len(d5) >= K else 0
+            if radius <= 0:
+                raise ValueError("Chua du mau cam phan biet duoc tren validation. Hay thu them.")
+            # Lam tron len de giam sai lech float o bien nguong tren ESP32.
+            limits[cam] = np.clip(np.ceil(radius * 10000) / 10000, 0.35, 0.40)
+            print(f"Nguong cam: {limits[cam]:.5f} (P95 validation: {radius:.5f})")
+        c = df.loc[mask, "c"].to_numpy()
+        detected = np.abs(c - background) >= OBJ_CLEAR_DELTA * background
+        keep = accept_color(z[mask], train_z, y, pred, distances[:, -1], agree, limits, c, bounds, nen)
+        print(f"{name} KNN: {correct.sum()}/{len(pred)}, F1 macro {f1_score(labels[mask], pred, average='macro'):.2%}")
+        pred = np.where(detected, pred, nen)
+        correct = pred == labels[mask]
+        keep |= ~detected
+        print(f"Clear: bo sot vat {((labels[mask] != nen) & ~detected).sum()}, dung nham nen {((labels[mask] == nen) & detected).sum()}")
+        print(f"Sau loc: dung {(correct & keep).sum()}, sai {(~correct & keep).sum()}, bo qua {(~keep).sum()}")
+        if "cam" in classes:
+            orange = classes[labels[mask]] == "cam"
+            print(f"Cam: nhan dung {(orange & correct & keep).sum()}/{orange.sum()}, "
+                  f"nhan nham mau khac thanh cam {((classes[pred] == 'cam') & ~orange & keep).sum()}")
+    out = sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "src" / "color_model.h"
+    export(out, scaler, classes, train_z, y, bounds, limits, background)
+
+
+if __name__ == "__main__":
+    main()

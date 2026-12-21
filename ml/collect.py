@@ -1,24 +1,26 @@
 # collect.py - thu du lieu cam bien mau TCS3200 tu ESP32 de huan luyen
-# Chay: python collect.py      (nho DONG Serial Monitor truoc)
+# Chay: python ml/collect.py cam --port COM6 (dong Serial Monitor truoc)
+import argparse
 import csv, sys, time
+from pathlib import Path
 import serial
 import serial.tools.list_ports
 
 PORT    = "COM6"        # <-- doi cho dung may (xem Device Manager)
 BAUD    = 9600
-CLASSES = ["do", "xanhla", "xanhduong", "vang", "nen"]   # nhan: viet lien, khong dau
+CLASSES = ["do", "xanhla", "xanhduong", "vang", "cam", "nen"]
 SAMPLES = 100           # so mau moi lan thu
 ROUNDS  = 3             # so vong; moi vong doi vi tri / khoang cach vat mot chut
-OUT     = "data.csv"
+OUT     = Path(__file__).with_name("data.csv")
 
 
-def open_port():
+def open_port(port):
     try:
-        return serial.Serial(PORT, BAUD, timeout=1)
+        return serial.Serial(port, BAUD, timeout=1)
     except serial.SerialException as e:
-        print(f"Khong mo duoc {PORT}: {e}")
+        print(f"Khong mo duoc {port}: {e}")
         print("Cac cong dang co:", [p.device for p in serial.tools.list_ports.comports()])
-        print("Sua PORT trong collect.py, va dam bao Serial Monitor da dong.")
+        print("Chon dung --port va dong Serial Monitor.")
         sys.exit(1)
 
 
@@ -41,21 +43,27 @@ def collect(ser, label, n):
     while time.time() < end:
         line = ser.readline().decode(errors="ignore").strip()
         if line.startswith("DATA,"):
-            rows.append(line.split(",")[1:])
+            row = line.split(",")[1:]
+            if len(row) == 5 and row[0] == label and all(v.isdecimal() for v in row[1:]):
+                rows.append(row)
         elif line == "END":
             break
     return rows
 
 
 def main():
-    ser = open_port()
-    wait_boot(ser)
+    parser = argparse.ArgumentParser(description="Thu 3 vong, moi vong doi vi tri hoac mau vat.")
+    parser.add_argument("label", nargs="?", choices=CLASSES, help="Bo trong de thu tat ca nhan")
+    parser.add_argument("--port", default=PORT)
+    args = parser.parse_args()
+    labels = [args.label] if args.label else CLASSES
     total = 0
-    with open(OUT, "a", newline="") as f:
+    with open_port(args.port) as ser, open(OUT, "a", newline="") as f:
+        wait_boot(ser)
         w = csv.writer(f)
         for rnd in range(1, ROUNDS + 1):
-            for label in CLASSES:
-                ans = input(f"[Vong {rnd}/{ROUNDS}] Dat '{label}' truoc cam bien roi Enter "
+            for label in labels:
+                ans = input(f"[Vong {rnd}/{ROUNDS}] Doi vi tri vat '{label}' (nen = de trong) roi Enter "
                             f"(s = bo qua, q = thoat): ").strip().lower()
                 if ans == "q":
                     print(f"Xong. Tong {total} mau trong {OUT}")

@@ -1,0 +1,1131 @@
+diff --git a/ml/collect.py b/ml/collect.py
+index eac3587..144cd81 100644
+--- a/ml/collect.py
++++ b/ml/collect.py
+@@ -1,24 +1,26 @@
+ # collect.py - thu du lieu cam bien mau TCS3200 tu ESP32 de huan luyen
+-# Chay: python collect.py      (nho DONG Serial Monitor truoc)
++# Chay: python ml/collect.py cam --port COM6 (dong Serial Monitor truoc)
++import argparse
+ import csv, sys, time
++from pathlib import Path
+ import serial
+ import serial.tools.list_ports
+ 
+ PORT    = "COM6"        # <-- doi cho dung may (xem Device Manager)
+ BAUD    = 9600
+-CLASSES = ["do", "xanhla", "xanhduong", "vang", "nen"]   # nhan: viet lien, khong dau
++CLASSES = ["do", "xanhla", "xanhduong", "vang", "cam", "nen"]
+ SAMPLES = 100           # so mau moi lan thu
+ ROUNDS  = 3             # so vong; moi vong doi vi tri / khoang cach vat mot chut
+-OUT     = "data.csv"
++OUT     = Path(__file__).with_name("data.csv")
+ 
+ 
+-def open_port():
++def open_port(port):
+     try:
+-        return serial.Serial(PORT, BAUD, timeout=1)
++        return serial.Serial(port, BAUD, timeout=1)
+     except serial.SerialException as e:
+-        print(f"Khong mo duoc {PORT}: {e}")
++        print(f"Khong mo duoc {port}: {e}")
+         print("Cac cong dang co:", [p.device for p in serial.tools.list_ports.comports()])
+-        print("Sua PORT trong collect.py, va dam bao Serial Monitor da dong.")
++        print("Chon dung --port va dong Serial Monitor.")
+         sys.exit(1)
+ 
+ 
+@@ -41,21 +43,27 @@ def collect(ser, label, n):
+     while time.time() < end:
+         line = ser.readline().decode(errors="ignore").strip()
+         if line.startswith("DATA,"):
+-            rows.append(line.split(",")[1:])
++            row = line.split(",")[1:]
++            if len(row) == 5 and row[0] == label and all(v.isdecimal() for v in row[1:]):
++                rows.append(row)
+         elif line == "END":
+             break
+     return rows
+ 
+ 
+ def main():
+-    ser = open_port()
+-    wait_boot(ser)
++    parser = argparse.ArgumentParser(description="Thu 3 vong, moi vong doi vi tri hoac mau vat.")
++    parser.add_argument("label", nargs="?", choices=CLASSES, help="Bo trong de thu tat ca nhan")
++    parser.add_argument("--port", default=PORT)
++    args = parser.parse_args()
++    labels = [args.label] if args.label else CLASSES
+     total = 0
+-    with open(OUT, "a", newline="") as f:
++    with open_port(args.port) as ser, open(OUT, "a", newline="") as f:
++        wait_boot(ser)
+         w = csv.writer(f)
+         for rnd in range(1, ROUNDS + 1):
+-            for label in CLASSES:
+-                ans = input(f"[Vong {rnd}/{ROUNDS}] Dat '{label}' truoc cam bien roi Enter "
++            for label in labels:
++                ans = input(f"[Vong {rnd}/{ROUNDS}] Doi vi tri vat '{label}' (nen = de trong) roi Enter "
+                             f"(s = bo qua, q = thoat): ").strip().lower()
+                 if ans == "q":
+                     print(f"Xong. Tong {total} mau trong {OUT}")
+diff --git a/ml/train.py b/ml/train.py
+index f9c672f..d1e9fdf 100644
+--- a/ml/train.py
++++ b/ml/train.py
+@@ -1,75 +1,160 @@
+-# train.py - huan luyen Logistic Regression tu data.csv va xuat color_model.h cho ESP32
+-# Chay: python train.py            -> tao color_model.h trong thu muc hien tai
+-#       python train.py ../src/color_model.h
++# python ml/train.py  ->  src/color_model.h
++from pathlib import Path
+ import sys
++
+ import numpy as np
+ import pandas as pd
+-from sklearn.linear_model import LogisticRegression
++from sklearn.metrics import f1_score
++from sklearn.neighbors import KNeighborsClassifier
+ from sklearn.preprocessing import StandardScaler
+-from sklearn.pipeline import make_pipeline
+-from sklearn.model_selection import train_test_split, cross_val_score
+-from sklearn.metrics import classification_report, confusion_matrix
+ 
+-OUT = sys.argv[1] if len(sys.argv) > 1 else "color_model.h"
++K = 5
++OBJ_CLEAR_DELTA = 0.08
++# D5 toi da cua mau validation dung la 0.0782. Ngoai vung nay can tach ro lop ke canh.
++CORE_DIST = 0.08
++RIVAL_RATIO = 0.40
++CLEAR_MARGIN = 3  # us, dao dong do khi bang tai chay
++RADIUS = {"do": 0.35, "xanhla": 0.35, "xanhduong": 0.35, "vang": 0.40, "nen": 0.05}
++RGB = ["r", "g", "b"]
+ 
+-df = pd.read_csv("data.csv", header=None, names=["label", "r", "g", "b", "c"])
+-df = df[(df[["r", "g", "b", "c"]] < 30000).all(axis=1)]   # bo mau bi het thoi gian cho
+ 
+-counts = df.label.value_counts()
+-print("So mau moi lop:\n", counts, "\n")
+-if counts.min() < 30:
+-    print("CANH BAO: co lop duoi 30 mau, nen thu them.")
+-if "nen" not in counts:
+-    print("CANH BAO: khong co lop 'nen' -> firmware khong phat hien duoc vat duoi cam bien mau bang ML.")
+-if len(counts) < 2:
+-    sys.exit("Can it nhat 2 lop.")
++def split(df):
++    # Nhu notebook: giu nguyen nhom RGB, xao tron rieng tung nhan voi seed 42.
++    groups = df.groupby(RGB, sort=False).ngroup()
++    if df.label.groupby(groups).nunique().max() > 1:
++        raise ValueError("Cung bo RGB co nhieu nhan, kiem tra lai du lieu.")
++    # collect.py ghi 100 dong/vong, ke ca khi chi thu rieng mau cam.
++    runs = df.groupby("label").cumcount() // 100
++    part = pd.Series("train", index=df.index)
++    for label, ids in groups.groupby(df.label):
++        table = pd.crosstab(ids, runs.loc[ids.index])
++        sizes = table.sum(axis=1).to_numpy()
++        target = int(len(ids) * 0.15)
++        if len(table) < 3 or target < 1:
++            raise ValueError(f"Qua it mau/nhom RGB cho {label}")
++        rng = np.random.default_rng(42)
++        # Voi du lieu thu them, chon moc gan 15% nhat neu nhom khong the chia dung.
++        best_error = np.inf
++        for _ in range(10000):
++            order = rng.permutation(len(table))
++            total = sizes[order].cumsum()
++            i = np.abs(total[:-2] - target).argmin() + 1
++            j = i + np.abs(total[i:-1] - total[i-1] - target).argmin() + 1
++            error = abs(total[i-1] - target) + abs(total[j-1] - total[i-1] - target)
++            if error > best_error:
++                continue
++            val, test = table.iloc[order[:i]], table.iloc[order[i:j]]
++            if table.shape[1] == 3 and len(ids) == 300:
++                if not all(t.sum().between(5, 25).all() for t in (val, test)):
++                    continue
++            best_error, val_ids, test_ids = error, val.index, test.index
++            if error == 0:
++                break
++        if not np.isfinite(best_error):
++            raise ValueError(f"Khong chia duoc nhom RGB cho {label}. Kiem tra cac vong do.")
++        part.loc[groups.isin(val_ids)] = "val"
++        part.loc[groups.isin(test_ids)] = "test"
++    assert part.groupby(groups).nunique().max() == 1
++    return part
+ 
+ 
+-def features(r, g, b, c):
+-    # PHAI giong het ham predictColor() trong firmware
+-    r, g, b, c = [np.maximum(np.asarray(v, dtype=float), 1.0) for v in (r, g, b, c)]
+-    return np.column_stack([c / r, c / g, c / b, np.log(c)])
++def floats(values):
++    return ", ".join(f"{x:.8e}f" for x in values)
+ 
+ 
+-X = features(df.r, df.g, df.b, df.c)
+-y = df.label.values
++def accept_color(query, train, y, pred, d5, agree, limits, c, bounds, nen):
++    keep = agree & (pred != nen) & (d5 <= limits[pred]) & (c >= bounds[0]) & (c <= bounds[1])
++    for i in np.flatnonzero(keep & (d5 > CORE_DIST)):
++        rival = np.linalg.norm(train[y != pred[i]] - query[i], axis=1).min()
++        keep[i] = d5[i] <= RIVAL_RATIO * rival
++    return keep
+ 
+-# Danh gia
+-Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.25, stratify=y, random_state=0)
+-model = make_pipeline(StandardScaler(), LogisticRegression(C=10, max_iter=5000))
+-model.fit(Xtr, ytr)
+-pred = model.predict(Xte)
+-print(classification_report(yte, pred))
+-print("Ma tran nham lan (hang = that, cot = doan):")
+-print(model.classes_)
+-print(confusion_matrix(yte, pred, labels=model.classes_))
+-cv = cross_val_score(make_pipeline(StandardScaler(), LogisticRegression(C=10, max_iter=5000)), X, y, cv=5)
+-print(f"\nCross-validation 5 lan: {cv.mean():.3f} +/- {cv.std():.3f}\n")
+ 
+-# Huan luyen lai tren toan bo du lieu de xuat
+-sc = StandardScaler().fit(X)
+-clf = LogisticRegression(C=10, max_iter=5000).fit(sc.transform(X), y)
+-classes = list(clf.classes_)
+-coef, bias = clf.coef_, clf.intercept_
+-if len(classes) == 2:                       # sklearn chi tra 1 hang cho 2 lop
+-    coef = np.vstack([-coef[0], coef[0]])
+-    bias = np.array([-bias[0], bias[0]])
++def export(out, scaler, classes, train, labels, clear, limits, background):
++    # RGB trung nhau van bo phieu theo so lan xuat hien (toi da K).
++    points, index, inverse, counts = np.unique(
++        train, axis=0, return_index=True, return_inverse=True, return_counts=True
++    )
++    if not np.array_equal(labels, labels[index][inverse.ravel()]):
++        raise ValueError("Trung ty le RGB giua cac nhan. Kiem tra lai mau.")
++    with open(out, "w", encoding="utf-8") as f:
++        print("// Generated by ml/train.py", "#pragma once", "#include <stdint.h>", sep="\n", file=f)
++        print(f"constexpr int NCLS = {len(classes)}, KNN_K = {K};", file=f)
++        names = ", ".join(f'"{c}"' for c in classes)
++        print(f"constexpr const char* CLS_NAME[NCLS] = {{{names}}};", file=f)
++        print(f"constexpr float MEAN[3] = {{{floats(scaler.mean_)}}};", file=f)
++        print(f"constexpr float SCALE[3] = {{{floats(scaler.scale_)}}};", file=f)
++        print(f"constexpr float MAX_DIST[NCLS] = {{{floats(limits)}}};", file=f)
++        print(f"constexpr float CORE_DIST = {CORE_DIST}f, RIVAL_RATIO = {RIVAL_RATIO}f;", file=f)
++        print(f"constexpr int CLEAR_MIN = {clear[0]}, CLEAR_MAX = {clear[1]};", file=f)
++        print(f"constexpr float CLEAR_BACKGROUND = {background:.1f}f;", file=f)
++        print(f"constexpr float OBJ_CLEAR_DELTA = {OBJ_CLEAR_DELTA}f;", file=f)
++        print("struct ColorPoint { float z[3]; uint8_t label, count; };", file=f)
++        print("constexpr ColorPoint POINTS[] = {", file=f)
++        for row, i, count in zip(points, index, counts):
++            print(f"  {{{{{floats(row)}}}, {labels[i]}, {min(K, count)}}},", file=f)
++        print("};", file=f)
++    print(f"Da ghi {out} ({len(points)} diem, {len(train)} luot train).")
+ 
+ 
+-def arr(a):
+-    return ", ".join(f"{v:.8g}f" for v in np.ravel(a))
++def main():
++    df = pd.read_csv(Path(__file__).with_name("data.csv"), header=None, names=["label", *RGB, "c"])
++    raw = df[RGB + ["c"]]
++    df = df[(raw.gt(0) & raw.lt(30000)).all(axis=1)].reset_index(drop=True)
++    if set(df.label) - {"cam"} != set(RADIUS):
++        raise ValueError(f"Can cac nhan {list(RADIUS)} va tuy chon 'cam'.")
++    if "cam" not in df.label.values:
++        print("CHUA CO MAU CAM. Mo hinh chi nhan 4 mau va nen. Thu them bang ml/collect.py cam.")
++    part = split(df)
++    print(pd.crosstab(df.label, part)[["train", "val", "test"]])
++    train = part == "train"
++    inv = 1.0 / df[RGB].to_numpy()
++    ratios = inv / inv.sum(axis=1, keepdims=True)
++    scaler = StandardScaler().fit(ratios[train])
++    z = scaler.transform(ratios)
++    classes, labels = np.unique(df.label, return_inverse=True)
++    y = labels[train]
++    if np.bincount(y, minlength=len(classes)).min() < K:
++        raise ValueError(f"Can it nhat {K} mau train moi nhan. Hay thu them du lieu.")
++    train_z = z[train]
++    model = KNeighborsClassifier(n_neighbors=K, weights="uniform", p=2).fit(train_z, y)
++    clear = df.loc[train & (df.label != "nen"), "c"]
++    bounds = (max(1, int(clear.min()) - CLEAR_MARGIN), int(clear.max()) + CLEAR_MARGIN)
++    background = df.loc[train & (df.label == "nen"), "c"].median()
++    nen = np.flatnonzero(classes == "nen")[0]
++    limits = np.array([RADIUS.get(c, 0.0) for c in classes])
++    for name in ("val", "test"):
++        mask = part == name
++        pred = model.predict(z[mask])
++        distances, indices = model.kneighbors(z[mask])
++        correct = pred == labels[mask]
++        agree = (y[indices] == pred[:, None]).all(axis=1)
++        if name == "val" and "cam" in classes:
++            cam = np.flatnonzero(classes == "cam")[0]
++            # Hieu chinh tren validation, giu nguyen nguong khi cham test.
++            d5 = distances[correct & agree & (pred == cam), -1]
++            radius = np.quantile(d5, 0.95) if len(d5) >= K else 0
++            if radius <= 0:
++                raise ValueError("Chua du mau cam phan biet duoc tren validation. Hay thu them.")
++            # Lam tron len de giam sai lech float o bien nguong tren ESP32.
++            limits[cam] = np.clip(np.ceil(radius * 10000) / 10000, 0.35, 0.40)
++            print(f"Nguong cam: {limits[cam]:.5f} (P95 validation: {radius:.5f})")
++        c = df.loc[mask, "c"].to_numpy()
++        detected = np.abs(c - background) >= OBJ_CLEAR_DELTA * background
++        keep = accept_color(z[mask], train_z, y, pred, distances[:, -1], agree, limits, c, bounds, nen)
++        print(f"{name} KNN: {correct.sum()}/{len(pred)}, F1 macro {f1_score(labels[mask], pred, average='macro'):.2%}")
++        pred = np.where(detected, pred, nen)
++        correct = pred == labels[mask]
++        keep |= ~detected
++        print(f"Clear: bo sot vat {((labels[mask] != nen) & ~detected).sum()}, dung nham nen {((labels[mask] == nen) & detected).sum()}")
++        print(f"Sau loc: dung {(correct & keep).sum()}, sai {(~correct & keep).sum()}, bo qua {(~keep).sum()}")
++        if "cam" in classes:
++            orange = classes[labels[mask]] == "cam"
++            print(f"Cam: nhan dung {(orange & correct & keep).sum()}/{orange.sum()}, "
++                  f"nhan nham mau khac thanh cam {((classes[pred] == 'cam') & ~orange & keep).sum()}")
++    out = sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "src" / "color_model.h"
++    export(out, scaler, classes, train_z, y, bounds, limits, background)
+ 
+ 
+-with open(OUT, "w") as f:
+-    f.write("#pragma once\n")
+-    f.write(f"const int NCLS = {len(classes)};\n")
+-    f.write("const char* CLS_NAME[NCLS] = {" + ", ".join(f'"{c}"' for c in classes) + "};\n")
+-    f.write(f"const float MEAN[4]  = {{{arr(sc.mean_)}}};\n")
+-    f.write(f"const float SCALE[4] = {{{arr(sc.scale_)}}};\n")
+-    f.write("const float W[NCLS][4] = {\n")
+-    for row in coef:
+-        f.write(f"  {{{arr(row)}}},\n")
+-    f.write("};\n")
+-    f.write(f"const float BIAS[NCLS] = {{{arr(bias)}}};\n")
+-print(f"Da ghi {OUT} ({len(classes)} lop: {classes})")
+-print("Buoc tiep: chep file vao src/ canh main.cpp, build va upload lai.")
++if __name__ == "__main__":
++    main()
+diff --git a/src/color_model.h b/src/color_model.h
+index cab8101..99a9a91 100644
+--- a/src/color_model.h
++++ b/src/color_model.h
+@@ -1,13 +1,208 @@
++// Generated by ml/train.py
+ #pragma once
+-const int NCLS = 5;
+-const char* CLS_NAME[NCLS] = {"do", "nen", "vang", "xanhduong", "xanhla"};
+-const float MEAN[4]  = {0.38062049f, 0.29955312f, 0.31342657f, 4.9003592f};
+-const float SCALE[4] = {0.049159908f, 0.022791913f, 0.036629594f, 0.15202904f};
+-const float W[NCLS][4] = {
+-  {6.6713407f, -4.429464f, -2.3242285f, -2.7344501f},
+-  {2.142965f, -1.7173557f, -1.844684f, 4.5029433f},
+-  {5.3451128f, -0.19012066f, -6.6315765f, -6.0588928f},
+-  {-17.134063f, 3.6904843f, 13.572334f, 7.6070259f},
+-  {2.9746446f, 2.646456f, -2.7718446f, -3.3166264f},
++#include <stdint.h>
++constexpr int NCLS = 5, KNN_K = 5;
++constexpr const char* CLS_NAME[NCLS] = {"do", "nen", "vang", "xanhduong", "xanhla"};
++constexpr float MEAN[3] = {3.82622333e-01f, 3.01428148e-01f, 3.15949519e-01f};
++constexpr float SCALE[3] = {4.73252189e-02f, 2.41751996e-02f, 3.81031981e-02f};
++constexpr float MAX_DIST[NCLS] = {3.50000000e-01f, 5.00000000e-02f, 4.00000000e-01f, 3.50000000e-01f, 3.50000000e-01f};
++constexpr float CORE_DIST = 0.08f, RIVAL_RATIO = 0.4f;
++constexpr int CLEAR_MIN = 101, CLEAR_MAX = 152;
++constexpr float CLEAR_BACKGROUND = 173.5f;
++constexpr float OBJ_CLEAR_DELTA = 0.08f;
++struct ColorPoint { float z[3]; uint8_t label, count; };
++constexpr ColorPoint POINTS[] = {
++  {{-1.52610035e+00f, 4.74634030e-01f, 1.59431921e+00f}, 3, 1},
++  {{-1.52203692e+00f, 4.48116365e-01f, 1.60609688e+00f}, 3, 2},
++  {{-1.52059364e+00f, 4.50771693e-01f, 1.60261957e+00f}, 3, 5},
++  {{-1.51915900e+00f, 4.53410905e-01f, 1.59916323e+00f}, 3, 5},
++  {{-1.51653809e+00f, 4.24280739e-01f, 1.61439009e+00f}, 3, 1},
++  {{-1.51544169e+00f, 4.61282913e-01f, 1.58955170e+00f}, 3, 1},
++  {{-1.51510719e+00f, 4.26997180e-01f, 1.61088938e+00f}, 3, 1},
++  {{-1.51401682e+00f, 4.63900865e-01f, 1.58612097e+00f}, 3, 5},
++  {{-1.51260050e+00f, 4.66502912e-01f, 1.58271094e+00f}, 3, 1},
++  {{-1.50850454e+00f, 4.40049328e-01f, 1.59440756e+00f}, 3, 5},
++  {{-1.50710067e+00f, 4.42712589e-01f, 1.59097417e+00f}, 3, 5},
++  {{-1.50301255e+00f, 4.16285609e-01f, 1.60266364e+00f}, 3, 2},
++  {{-1.49775203e+00f, 4.26583567e-01f, 1.58959622e+00f}, 3, 4},
++  {{-1.49525959e+00f, 4.66233514e-01f, 1.56134398e+00f}, 3, 1},
++  {{-1.49107806e+00f, 4.39648481e-01f, 1.57301773e+00f}, 3, 5},
++  {{-1.48936308e+00f, 3.74690948e-01f, 1.61210104e+00f}, 3, 1},
++  {{-1.48836155e+00f, 4.44966306e-01f, 1.56626976e+00f}, 3, 1},
++  {{-1.48554207e+00f, 4.15757299e-01f, 1.58130002e+00f}, 3, 1},
++  {{-1.48419227e+00f, 4.18485680e-01f, 1.57789246e+00f}, 3, 1},
++  {{-1.48270775e+00f, 3.87469053e-01f, 1.59572766e+00f}, 3, 1},
++  {{-1.48137580e+00f, 3.90244066e-01f, 1.59231269e+00f}, 3, 2},
++  {{-1.47727485e+00f, 3.64009592e-01f, 1.60386409e+00f}, 3, 5},
++  {{-1.47595498e+00f, 3.66843777e-01f, 1.60042658e+00f}, 3, 5},
++  {{-1.47186174e+00f, 3.40635593e-01f, 1.61197088e+00f}, 3, 5},
++  {{-1.46798649e+00f, 3.82319387e-01f, 1.58071073e+00f}, 3, 1},
++  {{-1.46385338e+00f, 3.56147266e-01f, 1.59218263e+00f}, 3, 5},
++  {{-1.45713900e+00f, 3.68790306e-01f, 1.57582161e+00f}, 3, 2},
++  {{-1.25843064e+00f, 3.09812044e-01f, 1.36644009e+00f}, 3, 4},
++  {{-1.24727865e+00f, 2.96609884e-01f, 1.36096534e+00f}, 3, 3},
++  {{-1.24665182e+00f, 2.99289481e-01f, 1.35848669e+00f}, 3, 5},
++  {{-1.24214073e+00f, 2.75119774e-01f, 1.36821866e+00f}, 3, 1},
++  {{-1.23542940e+00f, 2.86027085e-01f, 1.35296268e+00f}, 3, 1},
++  {{-1.21160727e+00f, 2.64751068e-01f, 1.33687385e+00f}, 4, 4},
++  {{-1.20480786e+00f, 2.75580329e-01f, 1.32155800e+00f}, 4, 1},
++  {{-1.20429005e+00f, 2.78306588e-01f, 1.31918515e+00f}, 4, 5},
++  {{-1.20085403e+00f, 2.98511568e-01f, 1.30209813e+00f}, 3, 1},
++  {{-1.19789993e+00f, 1.36936056e-01f, 1.40094330e+00f}, 3, 1},
++  {{-1.19231015e+00f, 2.67590214e-01f, 1.31110496e+00f}, 4, 5},
++  {{-1.17353722e+00f, 2.86432905e-01f, 1.27583340e+00f}, 3, 1},
++  {{-1.15276171e+00f, 2.59424953e-01f, 1.26716529e+00f}, 3, 1},
++  {{-1.14143459e+00f, 2.68843955e-01f, 1.24712066e+00f}, 3, 1},
++  {{-1.13351172e+00f, 2.00083055e-01f, 1.28090672e+00f}, 3, 1},
++  {{-1.12543585e+00f, 2.39020619e-01f, 1.24617169e+00f}, 3, 5},
++  {{-1.11900335e+00f, 2.48704601e-01f, 1.23203818e+00f}, 3, 1},
++  {{-1.11821257e+00f, 2.56305087e-01f, 1.22623376e+00f}, 3, 5},
++  {{-1.11419820e+00f, 2.28943424e-01f, 1.23860786e+00f}, 3, 3},
++  {{-1.11206289e+00f, 2.63438546e-01f, 1.21406975e+00f}, 3, 2},
++  {{-1.10845759e+00f, 2.30809480e-01f, 1.23029392e+00f}, 3, 1},
++  {{-1.10725816e+00f, 2.43708900e-01f, 1.22061994e+00f}, 3, 5},
++  {{-1.10702288e+00f, 2.46252130e-01f, 1.21871412e+00f}, 3, 5},
++  {{-1.10269550e+00f, 2.21443152e-01f, 1.22907987e+00f}, 3, 2},
++  {{-1.10246830e+00f, 2.24040307e-01f, 1.22714987e+00f}, 3, 5},
++  {{-1.09769324e+00f, 2.04432483e-01f, 1.23365961e+00f}, 3, 1},
++  {{-1.08991541e+00f, 2.38046772e-01f, 1.20267220e+00f}, 3, 1},
++  {{-6.43429607e-01f, 1.82779657e+00f, -3.60518299e-01f}, 4, 1},
++  {{-6.42849291e-01f, 1.79180517e+00f, -3.38403729e-01f}, 4, 1},
++  {{-6.37612732e-01f, 1.80183927e+00f, -3.51273978e-01f}, 4, 5},
++  {{-6.37199647e-01f, 1.83904144e+00f, -3.75390571e-01f}, 4, 1},
++  {{-6.33889276e-01f, 1.77402283e+00f, -3.38250014e-01f}, 4, 1},
++  {{-6.29308778e-01f, 1.81527987e+00f, -3.70115324e-01f}, 4, 1},
++  {{-6.27667647e-01f, 1.78501257e+00f, -3.52950070e-01f}, 4, 5},
++  {{-6.24080259e-01f, 1.82939658e+00f, -3.85565870e-01f}, 4, 1},
++  {{-6.23516468e-01f, 1.79385016e+00f, -3.63713107e-01f}, 4, 5},
++  {{-6.23508291e-01f, 1.78930171e+00f, -3.60837421e-01f}, 4, 1},
++  {{-6.22478206e-01f, 1.79493142e+00f, -3.65688674e-01f}, 4, 5},
++  {{-6.21397031e-01f, 1.79147580e+00f, -3.64839049e-01f}, 4, 5},
++  {{-6.17305391e-01f, 1.80481848e+00f, -3.78386464e-01f}, 4, 5},
++  {{-6.16138427e-01f, 1.80152295e+00f, -3.77744960e-01f}, 4, 5},
++  {{-6.15735944e-01f, 1.77044572e+00f, -3.58527397e-01f}, 4, 5},
++  {{-6.15063056e-01f, 1.80263919e+00f, -3.79788818e-01f}, 4, 2},
++  {{-6.14673327e-01f, 1.77146666e+00f, -3.60494947e-01f}, 4, 3},
++  {{-6.10553775e-01f, 1.78032474e+00f, -3.71231698e-01f}, 4, 4},
++  {{-6.09479787e-01f, 1.78136665e+00f, -3.73226681e-01f}, 4, 5},
++  {{-6.08184279e-01f, 1.77768961e+00f, -3.72502779e-01f}, 4, 5},
++  {{-6.07083495e-01f, 1.77874329e+00f, -3.74538503e-01f}, 4, 1},
++  {{-6.02921462e-01f, 1.78771734e+00f, -3.85401599e-01f}, 4, 5},
++  {{-6.01633643e-01f, 1.75787346e+00f, -3.68066163e-01f}, 4, 1},
++  {{-5.97675760e-01f, 1.79771245e+00f, -3.98258469e-01f}, 4, 1},
++  {{-5.97545964e-01f, 1.76675223e+00f, -3.78776459e-01f}, 4, 1},
++  {{-5.96057038e-01f, 1.76284653e+00f, -3.78147710e-01f}, 4, 1},
++  {{-5.93786503e-01f, 1.76486706e+00f, -3.82249734e-01f}, 4, 1},
++  {{9.21374072e-02f, -3.64670487e-01f, 1.16933987e-01f}, 1, 3},
++  {{9.43804671e-02f, -3.67751407e-01f, 1.16102785e-01f}, 1, 2},
++  {{9.60489459e-02f, -3.78667526e-01f, 1.20956400e-01f}, 1, 2},
++  {{9.90792976e-02f, -3.60799828e-01f, 1.05856165e-01f}, 1, 3},
++  {{1.00743032e-01f, -3.71730646e-01f, 1.10724998e-01f}, 1, 1},
++  {{1.03001822e-01f, -3.74822417e-01f, 1.09881144e-01f}, 1, 5},
++  {{1.04919404e-01f, -4.04464998e-01f, 1.26306677e-01f}, 1, 2},
++  {{1.05269578e-01f, -3.77925585e-01f, 1.09033384e-01f}, 1, 3},
++  {{1.05558099e-01f, -3.96679253e-01f, 1.20573606e-01f}, 1, 1},
++  {{1.07213828e-01f, -4.07646440e-01f, 1.25475457e-01f}, 1, 1},
++  {{1.07693709e-01f, -3.67892471e-01f, 9.96568728e-02f}, 1, 1},
++  {{1.09189515e-01f, -3.91936526e-01f, 1.13054187e-01f}, 1, 2},
++  {{1.10324875e-01f, -3.97273596e-01f, 1.15030230e-01f}, 1, 1},
++  {{1.10967671e-01f, -3.89614760e-01f, 1.09372586e-01f}, 1, 1},
++  {{1.11321469e-01f, -4.08360025e-01f, 1.20826400e-01f}, 1, 1},
++  {{1.11611646e-01f, -3.81887323e-01f, 1.03669952e-01f}, 1, 2},
++  {{1.13895145e-01f, -3.85001359e-01f, 1.02809534e-01f}, 1, 5},
++  {{1.16187722e-01f, -3.88126889e-01f, 1.01945135e-01f}, 1, 1},
++  {{1.21294056e-01f, -4.13425685e-01f, 1.11654164e-01f}, 1, 1},
++  {{1.22103200e-01f, -3.92143297e-01f, 9.71462239e-02f}, 1, 5},
++  {{1.22509159e-01f, -3.92071006e-01f, 9.65961457e-02f}, 1, 2},
++  {{1.24194449e-01f, -3.89761791e-01f, 9.30378508e-02f}, 1, 1},
++  {{1.25365453e-01f, -4.14130486e-01f, 1.07044549e-01f}, 1, 1},
++  {{1.26091884e-01f, -4.06377630e-01f, 1.01223375e-01f}, 1, 5},
++  {{1.28081406e-01f, -4.03628434e-01f, 9.70080620e-02f}, 1, 5},
++  {{1.28796794e-01f, -3.95998803e-01f, 9.12787861e-02f}, 1, 1},
++  {{1.30071177e-01f, -4.20578447e-01f, 1.05290927e-01f}, 1, 2},
++  {{1.30877817e-01f, -3.99347050e-01f, 9.08184487e-02f}, 1, 5},
++  {{1.32696569e-01f, -4.09906337e-01f, 9.52590218e-02f}, 1, 1},
++  {{1.37238525e-01f, -4.16784667e-01f, 9.39818566e-02f}, 1, 5},
++  {{1.38939723e-01f, -4.13770151e-01f, 8.99563124e-02f}, 1, 1},
++  {{1.39624941e-01f, -4.20028754e-01f, 9.30761264e-02f}, 1, 2},
++  {{1.40463519e-01f, -4.11793663e-01f, 8.68097010e-02f}, 1, 1},
++  {{1.42026817e-01f, -4.09766217e-01f, 8.35816953e-02f}, 1, 3},
++  {{1.46012711e-01f, -4.23964684e-01f, 8.76395561e-02f}, 1, 1},
++  {{1.46749721e-01f, -4.15701341e-01f, 8.14813554e-02f}, 1, 1},
++  {{1.47551508e-01f, -4.08063449e-01f, 7.56395288e-02f}, 1, 5},
++  {{1.49083118e-01f, -4.05646400e-01f, 7.22036903e-02f}, 1, 1},
++  {{1.51450724e-01f, -4.08818178e-01f, 7.12754453e-02f}, 1, 1},
++  {{1.51494768e-01f, -4.22099805e-01f, 7.96474877e-02f}, 1, 5},
++  {{1.53827781e-01f, -4.12001720e-01f, 7.03429262e-02f}, 1, 1},
++  {{1.56214345e-01f, -4.15197093e-01f, 6.94061043e-02f}, 1, 2},
++  {{1.57055229e-01f, -4.07540612e-01f, 6.35039231e-02f}, 1, 1},
++  {{1.58610475e-01f, -4.18404364e-01f, 6.84649507e-02f}, 1, 5},
++  {{1.62463109e-01f, -4.19118004e-01f, 6.41326547e-02f}, 1, 1},
++  {{1.62555645e-01f, -4.32433627e-01f, 7.24660378e-02f}, 1, 3},
++  {{1.63327816e-01f, -4.11508763e-01f, 5.82308561e-02f}, 1, 2},
++  {{1.64967986e-01f, -4.35673735e-01f, 7.15255830e-02f}, 1, 1},
++  {{1.68167706e-01f, -4.17939675e-01f, 5.62997780e-02f}, 1, 1},
++  {{1.69699194e-01f, -4.28773098e-01f, 6.12710710e-02f}, 1, 4},
++  {{1.72130623e-01f, -4.32015505e-01f, 6.03083680e-02f}, 1, 3},
++  {{7.34133905e-01f, 2.63858037e-01f, -1.07922354e+00f}, 2, 1},
++  {{7.39370780e-01f, 2.60053878e-01f, -1.08331428e+00f}, 2, 1},
++  {{7.58810660e-01f, 2.27349066e-01f, -1.08670904e+00f}, 2, 1},
++  {{7.64278829e-01f, 2.23323619e-01f, -1.09094664e+00f}, 2, 1},
++  {{7.64370193e-01f, 2.35330156e-01f, -1.09867786e+00f}, 2, 1},
++  {{7.69851284e-01f, 2.31315784e-01f, -1.10293854e+00f}, 2, 2},
++  {{7.82362185e-01f, 2.04635584e-01f, -1.10154974e+00f}, 2, 3},
++  {{7.87930690e-01f, 2.00510484e-01f, -1.10584873e+00f}, 2, 5},
++  {{7.87937801e-01f, 2.12604223e-01f, -1.11353064e+00f}, 2, 1},
++  {{7.93519296e-01f, 2.08490077e-01f, -1.11785272e+00f}, 2, 3},
++  {{8.06155543e-01f, 1.81673798e-01f, -1.11653326e+00f}, 2, 3},
++  {{8.37261505e-01f, 3.22328142e-01f, -1.24440818e+00f}, 2, 1},
++  {{8.47736300e-01f, 3.37344718e-01f, -1.26694567e+00f}, 2, 1},
++  {{8.49470344e-01f, 3.07567865e-01f, -1.25020699e+00f}, 2, 4},
++  {{8.60320910e-01f, 3.11165657e-01f, -1.26596637e+00f}, 2, 5},
++  {{8.62030905e-01f, 2.81411924e-01f, -1.24921248e+00f}, 2, 1},
++  {{8.72527610e-01f, 2.96370247e-01f, -1.27174023e+00f}, 2, 1},
++  {{9.06251590e-01f, 5.87008162e-01f, -1.49802634e+00f}, 2, 5},
++  {{9.11974034e-01f, 5.95317317e-01f, -1.51040565e+00f}, 2, 5},
++  {{9.14756027e-01f, 5.60231572e-01f, -1.49160024e+00f}, 2, 5},
++  {{9.20489305e-01f, 5.68531533e-01f, -1.50398717e+00f}, 2, 5},
++  {{1.11141646e+00f, -1.43770326e+00f, -4.68235339e-01f}, 0, 1},
++  {{1.11511933e+00f, -1.44792039e+00f, -4.66351985e-01f}, 0, 2},
++  {{1.11586945e+00f, -1.45239129e+00f, -4.64447011e-01f}, 0, 1},
++  {{1.12143909e+00f, -1.44572280e+00f, -4.75595590e-01f}, 0, 3},
++  {{1.12491566e+00f, -1.46872925e+00f, -4.65316774e-01f}, 0, 2},
++  {{1.12588561e+00f, -1.46037742e+00f, -4.71820433e-01f}, 0, 5},
++  {{1.12685457e+00f, -1.45197293e+00f, -4.78356267e-01f}, 0, 2},
++  {{1.13046762e+00f, -1.46209830e+00f, -4.76419571e-01f}, 0, 5},
++  {{1.13144477e+00f, -1.45373352e+00f, -4.82940394e-01f}, 0, 5},
++  {{1.13242094e+00f, -1.44531604e+00f, -4.89493428e-01f}, 0, 1},
++  {{1.13688102e+00f, -1.45999762e+00f, -4.85718002e-01f}, 0, 5},
++  {{1.13787631e+00f, -1.45158765e+00f, -4.92290018e-01f}, 0, 1},
++  {{1.14143357e+00f, -1.46173543e+00f, -4.90269808e-01f}, 0, 1},
++  {{1.17348147e+00f, -1.49507087e+00f, -5.08923964e-01f}, 0, 1},
++  {{1.21293738e+00f, -1.56815396e+00f, -5.11560523e-01f}, 0, 1},
++  {{1.21424236e+00f, -1.55981939e+00f, -5.18469347e-01f}, 0, 3},
++  {{1.21432877e+00f, -1.57353518e+00f, -5.09874466e-01f}, 0, 1},
++  {{1.21887179e+00f, -1.57498136e+00f, -5.14599471e-01f}, 0, 2},
++  {{1.22008155e+00f, -1.55296958e+00f, -5.30067760e-01f}, 0, 1},
++  {{1.22019937e+00f, -1.56665724e+00f, -5.21529726e-01f}, 0, 5},
++  {{1.22471680e+00f, -1.56813766e+00f, -5.26201230e-01f}, 0, 4},
++  {{1.22483761e+00f, -1.58184176e+00f, -5.17656487e-01f}, 0, 5},
++  {{1.22605240e+00f, -1.55979988e+00f, -5.33150126e-01f}, 0, 5},
++  {{1.23069649e+00f, -1.57499054e+00f, -5.29280245e-01f}, 0, 5},
++  {{1.23205495e+00f, -1.56666338e+00f, -5.36250785e-01f}, 0, 3},
++  {{1.23670790e+00f, -1.58187667e+00f, -5.32377561e-01f}, 0, 5},
++  {{1.24134789e+00f, -1.59704756e+00f, -5.28515132e-01f}, 0, 3},
++  {{1.30870843e+00f, -1.65777785e+00f, -5.73647446e-01f}, 0, 1},
++  {{1.31038265e+00f, -1.64951183e+00f, -5.80971383e-01f}, 0, 3},
++  {{1.31519403e+00f, -1.66515440e+00f, -5.77022569e-01f}, 0, 2},
++  {{1.32607484e+00f, -1.67377408e+00f, -5.85067935e-01f}, 0, 1},
++  {{1.32732940e+00f, -1.65120756e+00f, -6.00943840e-01f}, 0, 1},
++  {{1.33388077e+00f, -1.65860658e+00f, -6.04386393e-01f}, 0, 4},
++  {{1.33870014e+00f, -1.67424065e+00f, -6.00452881e-01f}, 0, 5},
++  {{1.33920318e+00f, -1.68867199e+00f, -5.91921473e-01f}, 0, 1},
++  {{1.34350558e+00f, -1.68982956e+00f, -5.96530730e-01f}, 0, 4},
++  {{1.34957222e+00f, -1.68289414e+00f, -6.08465959e-01f}, 0, 1},
++  {{1.35011233e+00f, -1.69731352e+00f, -5.99988172e-01f}, 0, 3},
++  {{1.35137275e+00f, -1.67475185e+00f, -6.15868268e-01f}, 0, 1},
++  {{1.35619384e+00f, -1.69037081e+00f, -6.11946500e-01f}, 0, 5},
+ };
+-const float BIAS[NCLS] = {8.1043225f, 4.6754835f, 8.5327164f, -31.750835f, 10.438313f};
+diff --git a/src/main.cpp b/src/main.cpp
+index 968ee4d..350b5dd 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -47,7 +47,7 @@ const uint8_t PIN_S2 = 11, PIN_S3 = 12, PIN_COLOR = 13;
+ // Gia tri tho (us): cang sang cang NHO. Hieu chuan bang lenh w / u
+ float calW[3] = {50, 50, 50};      // R G B khi nhin giay trang
+ float calK[3] = {400, 400, 400};   // R G B khi nhin nen den
+-const float ML_MIN_CONF = 0.99f;    // duoi nguong nay -> "KHONG CHAC"
++
+ // ---------------- BĂNG TẢI (RELAY) + CẢM BIẾN QUANG NPN ----------------
+ // Relay IN -> GPIO14 (VCC relay 5V, GND chung). Cam bien NPN: OUT -> GPIO21, GND chung.
+ const uint8_t PIN_RELAY = 14, PIN_PHOTO = 21;
+@@ -63,12 +63,12 @@ unsigned long photoSince = 0, stopAt = 0;
+ 
+ // ---------------- CHU TRÌNH TỰ ĐỘNG ----------------
+ // Bam BAT DAU: bang tai chay -> vat toi cam bien mau (dung, doc mau)
+-//              -> bang tai chay tiep -> vat toi cam bien quang (dung tai vi tri gap)
++//              -> toi cam bien quang: gap mau da nhan, cho mau la di qua
+ const unsigned long SEQ_TIMEOUT_MS  = 30000;  // qua thoi gian nay ma chua thay vat -> huy
+-const unsigned long SEQ_POLL_MS     = 80;     // chu ky kiem tra vat duoi cam bien mau
++const unsigned long SEQ_POLL_MS     = 20;     // chi doc Clear khi bang tai dang chay
++const unsigned long COLOR_ADVANCE_MS = 80;    // tu mep vat den vung doc, can chinh theo toc do bang tai
+ const unsigned long COLOR_SETTLE_MS = 400;    // cho vat dung han roi moi doc mau
+-const float OBJ_RATIO_LOW = 0.75f, OBJ_RATIO_HIGH = 1.33f;  // nguong phat hien vat (khi khong co ML)
+-enum SeqState { SEQ_IDLE, SEQ_TO_COLOR, SEQ_READ, SEQ_TO_PICK, SEQ_PICK };
++enum SeqState { SEQ_IDLE, SEQ_TO_COLOR, SEQ_CENTER, SEQ_READ, SEQ_TO_PICK, SEQ_PASS, SEQ_PASS_CLEAR, SEQ_PICK };
+ bool armBusy = false;          // true khi canh tay dang gap/phan loai (chi nhan lenh q)
+ int  seqCount = 0;             // so vat da phan loai
+ 
+@@ -76,7 +76,7 @@ int  seqCount = 0;             // so vat da phan loai
+ const float Z_LIFT    = 60;    // mm: nang len cao hon diem gap/tha truoc khi di chuyen
+ const int   GRIP_HOLD = 15;    // goc gap khi kep vat (CHINH theo be rong vat, 0 = khep hoan toan)
+ const int   NBIN = 5;
+-const char* BIN_NAME[NBIN] = {"do", "xanhla", "xanhduong", "vang", "khac"};  // "khac" = mau la / khong chac
++const char* BIN_NAME[NBIN] = {"do", "xanhla", "xanhduong", "vang", "cam"};
+ struct Pose { float q[3]; bool set; };
+ Pose posePick;                 // vi tri gap tren bang tai (cho cam bien quang)
+ Pose binPose[NBIN];            // vi tri tha cho tung mau
+@@ -94,10 +94,17 @@ unsigned long lcdLast = 0, lcdHoldUntil = 0;
+ 
+ void lcdRefresh();                 // khai bao truoc (PlatformIO khong tu tao prototype)
+ SeqState seqState = SEQ_IDLE;
++bool testOneColor = false;  // dung sau khi doc mau, khong di chuyen tay may
+ unsigned long seqT0 = 0, seqPhotoSince = 0, seqLastPoll = 0;
+ String lastColor = "-";
+-float baseClear = 0;     // gia tri kenh Clear khi bang tai trong (chi dung khi khong co ML)
++#if HAVE_MODEL
++float baseClear = CLEAR_BACKGROUND;  // trung vi nen train, lenh N do lai theo bang tai that
++#else
++const float OBJ_CLEAR_DELTA = 0.08f;
++float baseClear = 0;
++#endif
+ int nenIdx = -1;         // chi so lop "nen" trong mo hinh ML (-1 neu khong co)
++bool camTrained = false;
+ 
+ // ---------------- CẤU HÌNH ĐỘNG CƠ ----------------
+ const bool  LIM_ACTIVE   = LOW;
+@@ -437,7 +444,7 @@ uint32_t readChannel(bool s2, bool s3) {
+   uint32_t sum = 0;
+   for (uint8_t k = 0; k < 5; k++) {
+     uint32_t t = pulseIn(PIN_COLOR, LOW, 30000);
+-    if (t == 0) t = 30000;
++    if (t == 0) return 30000;  // khong tron xung timeout vao trung binh
+     sum += t;
+   }
+   uint32_t v = sum / 5;
+@@ -516,31 +523,61 @@ void collectData(const char* label, int n) {
+ }
+ 
+ // --- Suy luan ML ---
++// Nguong tren khoang cach toi lang gieng thu K, khong phai xac suat.
++constexpr int UNKNOWN_COLOR = -1, INVALID_READING = -2;
++
++bool clearDetectsObject(uint32_t clear) {
++  return fabsf((float)clear - baseClear) >= OBJ_CLEAR_DELTA * baseClear;
++}
++
+ #if HAVE_MODEL
+-// PHAI giong het ham features() trong train.py
+-int predictColor(const uint32_t raw[4], float &conf) {
+-  float f[4] = {
+-    (float)raw[3] / raw[0],
+-    (float)raw[3] / raw[1],
+-    (float)raw[3] / raw[2],
+-    logf((float)raw[3])
+-  };
+-  for (int i = 0; i < 4; i++) f[i] = (f[i] - MEAN[i]) / SCALE[i];
+-
+-  float z[NCLS], zmax = -1e30f;
+-  for (int c = 0; c < NCLS; c++) {
+-    z[c] = BIAS[c];
+-    for (int i = 0; i < 4; i++) z[c] += W[c][i] * f[i];
+-    if (z[c] > zmax) zmax = z[c];
++int predictColor(const uint32_t raw[4]) {
++  for (int j = 0; j < 4; j++)
++    if (!raw[j] || raw[j] >= 30000) return INVALID_READING;
++  if (!clearDetectsObject(raw[3])) return nenIdx;
++
++  float z[3] = {1.0f / raw[0], 1.0f / raw[1], 1.0f / raw[2]};
++  float total = z[0] + z[1] + z[2];
++  for (int j = 0; j < 3; j++) z[j] = (z[j] / total - MEAN[j]) / SCALE[j];
++
++  float dist[KNN_K];
++  float nearest[NCLS];
++  for (int c = 0; c < NCLS; c++) nearest[c] = 1e30f;
++  int label[KNN_K];
++  for (int i = 0; i < KNN_K; i++) {
++    dist[i] = 1e30f;
++    label[i] = UNKNOWN_COLOR;
++  }
++  for (const auto &point : POINTS) {
++    float d2 = 0;
++    for (int j = 0; j < 3; j++) {
++      float dx = z[j] - point.z[j];
++      d2 += dx * dx;
++    }
++    if (d2 < nearest[point.label]) nearest[point.label] = d2;
++    for (int n = 0; n < point.count && d2 < dist[KNN_K - 1]; n++) {
++      int i = KNN_K - 1;
++      while (i > 0 && d2 < dist[i - 1]) {
++        dist[i] = dist[i - 1];
++        label[i] = label[i - 1];
++        i--;
++      }
++      dist[i] = d2;
++      label[i] = point.label;
++    }
+   }
+-  float sum = 0; int best = 0;
+-  for (int c = 0; c < NCLS; c++) {
+-    z[c] = expf(z[c] - zmax);
+-    sum += z[c];
+-    if (z[c] > z[best]) best = c;
++  int k = label[0];
++  for (int i = 1; i < KNN_K; i++) if (label[i] != k) return UNKNOWN_COLOR;
++  if (k < 0 || k == nenIdx || raw[3] < CLEAR_MIN || raw[3] > CLEAR_MAX) return UNKNOWN_COLOR;
++  float d5sq = dist[KNN_K - 1];
++  if (d5sq > MAX_DIST[k] * MAX_DIST[k]) return UNKNOWN_COLOR;
++  // Ngoai vung gan, yeu cau mau thang tach biet voi moi lop khac.
++  if (d5sq > CORE_DIST * CORE_DIST) {
++    for (int c = 0; c < NCLS; c++) {
++      if (c != k && d5sq > RIVAL_RATIO * RIVAL_RATIO * nearest[c]) return UNKNOWN_COLOR;
++    }
+   }
+-  conf = z[best] / sum;
+-  return best;
++  return k;
+ }
+ #endif
+ 
+@@ -548,14 +585,10 @@ void readColorML() {
+ #if HAVE_MODEL
+   uint32_t raw[4];
+   readRaw4(raw);
+-  float conf;
+-  int k = predictColor(raw, conf);
+-  char b[96];
+-  if (conf < ML_MIN_CONF)
+-    snprintf(b, sizeof(b), "Mau: KHONG CHAC (gan nhat %s, %.0f%%)", CLS_NAME[k], conf * 100);
+-  else
+-    snprintf(b, sizeof(b), "Mau ML: %s (%.0f%%)", CLS_NAME[k], conf * 100);
+-  say(b);
++  int k = predictColor(raw);
++  if (k == INVALID_READING) say("Loi xung cam bien mau");
++  else if (k == UNKNOWN_COLOR) say("Mau la / khong chac -> cho qua");
++  else say(String("Mau ML: ") + CLS_NAME[k] + " | Clear=" + String(raw[3]) + " nen=" + String(baseClear, 1));
+ #else
+   say("Chua co color_model.h, hay chay train.py roi dat file vao thu muc sketch");
+ #endif
+@@ -621,40 +654,29 @@ void beltUpdate() {
+ // ====================================================================
+ //  CHU TRÌNH TỰ ĐỘNG: BĂNG TẢI -> CẢM BIẾN MÀU -> VỊ TRÍ GẮP
+ // ====================================================================
+-bool usingML() {
+-#if HAVE_MODEL
+-  return nenIdx >= 0;
+-#else
+-  return false;
+-#endif
+-}
+-
+-void captureBase() {
++bool captureBase() {
++  if (beltOn || seqState != SEQ_IDLE) { say("Dung bang tai va lay vat ra truoc khi luu nen"); return false; }
+   float sum = 0;
+-  for (int i = 0; i < 5; i++) sum += readChannel(HIGH, LOW);   // kenh clear
++  for (int i = 0; i < 5; i++) {
++    uint32_t c = readChannel(HIGH, LOW);
++    if (!c || c >= 30000) { say("Loi xung Clear, giu nguyen nen"); return false; }
++    sum += c;
++  }
+   baseClear = sum / 5.0f;
+   char b[64];
+   snprintf(b, sizeof(b), "Da luu nen (bang tai trong): clear=%.0f", baseClear);
+   say(b);
++  return true;
+ }
+ 
+-// Co vat duoi cam bien mau khong?
+-bool objectUnderColor() {
+-#if HAVE_MODEL
+-  if (nenIdx >= 0) {
+-    uint32_t raw[4];
+-    readRaw4(raw);
+-    float conf;
+-    int k = predictColor(raw, conf);
+-    return k != nenIdx;                             // khac "nen" = co vat
+-  }
+-#endif
+-  float c = (float)readChannel(HIGH, LOW);
+-  float ratio = c / baseClear;
+-  return ratio < OBJ_RATIO_LOW || ratio > OBJ_RATIO_HIGH;
++// KNN co the tu choi nen khi anh sang thay doi. Chi dung Clear de kich dung.
++int objectUnderColor() {
++  uint32_t c = readChannel(HIGH, LOW);
++  if (!c || c >= 30000 || baseClear <= 0) return INVALID_READING;
++  return clearDetectsObject(c);
+ }
+ 
+-// Doc 5 mau, bo phieu lay ket qua pho bien nhat
++// Chi chap nhan khi it nhat 4/5 lan do doc cung mot nhan.
+ String sampleColorName() {
+   const int N = 5;
+   String names[N];
+@@ -662,12 +684,13 @@ String sampleColorName() {
+     uint32_t raw[4];
+     readRaw4(raw);
+ #if HAVE_MODEL
+-    float conf;
+-    int k = predictColor(raw, conf);
+-    names[i] = (conf < ML_MIN_CONF) ? String("KHONG CHAC") : String(CLS_NAME[k]);
++    int k = predictColor(raw);
++    if (k == INVALID_READING) return "";
++    names[i] = k < 0 ? "KHONG CHAC" : CLS_NAME[k];
+ #else
+     float n[3];
+     for (uint8_t j = 0; j < 3; j++) {
++      if (raw[j] >= 30000) return "";
+       float span = calK[j] - calW[j];
+       if (span < 1) span = 1;
+       n[j] = constrain((calK[j] - (float)raw[j]) / span, 0.0f, 1.0f);
+@@ -675,18 +698,17 @@ String sampleColorName() {
+     names[i] = classify(n[0], n[1], n[2]);
+ #endif
+   }
+-  int bestVotes = 0, bestIdx = 0;
+   for (int i = 0; i < N; i++) {
+-    int v = 0;
+-    for (int j = 0; j < N; j++) if (names[i] == names[j]) v++;
+-    if (v > bestVotes) { bestVotes = v; bestIdx = i; }
++    int votes = 0;
++    for (int j = 0; j < N; j++) if (names[i] == names[j]) votes++;
++    if (votes >= 4) return names[i] + " (" + String(votes) + "/5)";
+   }
+-  return names[bestIdx] + " (" + String(bestVotes) + "/" + String(N) + ")";
++  return "KHONG CHAC";
+ }
+ 
+ // Vat o cam bien quang on dinh du PHOTO_DEBOUNCE_MS
+-bool photoStableSeq() {
+-  if (objectRaw()) {
++bool photoStableSeq(bool active = true) {
++  if (objectRaw() == active) {
+     if (seqPhotoSince == 0) seqPhotoSince = millis();
+     else if (millis() - seqPhotoSince >= PHOTO_DEBOUNCE_MS) { seqPhotoSince = 0; return true; }
+   } else {
+@@ -705,14 +727,19 @@ void seqAbort(const char* why) {
+ void savePoses() {
+   if (!prefs.begin("robot", false)) return;
+   prefs.putBytes("pick", &posePick, sizeof(posePick));
+-  prefs.putBytes("bins", binPose, sizeof(binPose));
++  prefs.putBytes("binsV2", binPose, sizeof(binPose));
+   prefs.end();
+ }
+ 
+ void loadPoses() {
+   if (!prefs.begin("robot", true)) return;
+   if (prefs.getBytesLength("pick") == sizeof(posePick)) prefs.getBytes("pick", &posePick, sizeof(posePick));
+-  if (prefs.getBytesLength("bins") == sizeof(binPose))  prefs.getBytes("bins", binPose, sizeof(binPose));
++  if (prefs.getBytesLength("binsV2") == sizeof(binPose)) {
++    prefs.getBytes("binsV2", binPose, sizeof(binPose));
++  } else if (prefs.getBytesLength("bins") == sizeof(binPose)) {
++    prefs.getBytes("bins", binPose, sizeof(binPose));
++    binPose[4] = Pose{};  // Vi tri "khac" cu khong phai o cam.
++  }
+   prefs.end();
+ }
+ 
+@@ -722,7 +749,7 @@ void teachPose(String n) {
+   Pose* p = nullptr;
+   if (n == "pick" || n == "gap") p = &posePick;
+   else for (int i = 0; i < NBIN; i++) if (n == BIN_NAME[i]) p = &binPose[i];
+-  if (!p) { say("Ten sai. Dung: pick, do, xanhla, xanhduong, vang, khac"); return; }
++  if (!p) { say("Ten sai. Dung: pick, do, xanhla, xanhduong, vang, cam"); return; }
+   if (!allHomed()) { say("Chua home du 3 khop, khong the luu vi tri"); return; }
+   for (int i = 0; i < 3; i++) p->q[i] = posDeg[i];
+   p->set = true;
+@@ -755,8 +782,8 @@ String colorKey(String k) {
+ }
+ 
+ int binIndexOf(const String &k) {
+-  for (int i = 0; i < NBIN - 1; i++) if (k == BIN_NAME[i]) return i;
+-  return NBIN - 1;                                   // khong khop -> "khac"
++  for (int i = 0; i < NBIN; i++) if (k == BIN_NAME[i]) return i;
++  return -1;  // khong tu dong gap mau khac
+ }
+ 
+ bool moveToPose(const float q[3]) { return moveToAngles(q[0], q[1], q[2]); }
+@@ -774,6 +801,7 @@ void seqFail(const char* why) { armBusy = false; seqAbort(why); }
+ 
+ void pickAndSort() {
+   int bi = binIndexOf(colorKey(lastColor));
++  if (bi < 0) { seqAbort("Mau khong hop le, khong gap"); return; }
+   if (!posePick.set) { seqAbort("Chua day vi tri gap: jog robot toi vat roi gui T pick"); return; }
+   if (!binPose[bi].set) {
+     String m = String("Chua day vi tri tha cho mau '") + BIN_NAME[bi] + "' (gui T " + BIN_NAME[bi] + ")";
+@@ -809,54 +837,97 @@ void pickAndSort() {
+   say(String("Phan loai xong (") + String(seqCount) + "), ve DH, bang tai chay tiep");
+ }
+ 
+-void seqStart() {
++void seqStart(bool testOnly = false) {
+   if (seqState != SEQ_IDLE) { say("Chu trinh dang chay"); return; }
++  if (testOnly && beltOn) { say("Dung bang tai truoc khi thu mau"); return; }
+   if (objectRaw()) { say("Co vat o cam bien quang, hay lay vat ra truoc"); return; }
+-  if (!allHomed()) { say("Chua home du 3 khop, bam Home ca 3 truoc"); return; }
+-  if (!posePick.set) { say("Chua day vi tri gap: jog robot toi vat roi gui T pick (hoac nut Luu diem gap)"); return; }
+-  if (!usingML() && baseClear <= 0) captureBase(); // dam bao bang tai dang trong
++  if (!testOnly && !allHomed()) { say("Chua home du 3 khop, bam Home ca 3 truoc"); return; }
++  if (!testOnly && !posePick.set) { say("Chua day vi tri gap: jog robot toi vat roi gui T pick (hoac nut Luu diem gap)"); return; }
++  if (baseClear <= 0 && !captureBase()) return;
++  testOneColor = testOnly;
+   lastColor = "-";
+-  seqCount = 0;
+-  goDH();                                          // canh tay ve DH cho
++  if (!testOnly) {
++    seqCount = 0;
++    goDH();
++  }
+   seqPhotoSince = 0;
+   seqLastPoll = 0;
+   seqState = SEQ_TO_COLOR;
+   seqT0 = millis();
+   beltSet(true);
+-  say("BAT DAU: bang tai chay toi cam bien mau");
++  say(testOnly ? "THU: dung sau 1 vat, khong gap" : "BAT DAU: bang tai chay toi cam bien mau");
+ }
+ 
+ // Goi lien tuc trong loop(), khong chan (tru luc doc mau ~vai tram ms)
+ void seqUpdate() {
+-  if (seqState == SEQ_IDLE) return;
++  if (seqState == SEQ_IDLE || seqState == SEQ_PICK) return;
+   unsigned long now = millis();
+ 
+-  if (seqState == SEQ_TO_COLOR) {
+-    if (photoStableSeq()) { seqAbort("Vat toi cam bien quang ma chua doc mau, kiem tra vi tri cam bien mau"); return; }
++  if (seqState == SEQ_TO_COLOR || seqState == SEQ_CENTER) {
++    // Vat co the giong nen den muc TCS3200 khong phat hien.
++    if (photoStableSeq()) {
++      lastColor = "CHUA DOC";
++      if (testOneColor) { seqAbort("Thu: vat da toi cam bien quang, chua doc duoc mau"); return; }
++      seqState = SEQ_PASS_CLEAR;
++      seqT0 = now;
++      say("Vat chua doc duoc mau -> cho qua");
++      return;
++    }
+     if (now - seqT0 > SEQ_TIMEOUT_MS) { seqAbort("Qua thoi gian: khong thay vat o cam bien mau"); return; }
+-    if (now - seqLastPoll < SEQ_POLL_MS) return;
+-    seqLastPoll = now;
+-    if (objectUnderColor()) {
++    if (seqPhotoSince) return;
++    if (seqState == SEQ_CENTER) {
++      if (now - seqT0 < COLOR_ADVANCE_MS) return;
+       beltSet(false);
+       seqState = SEQ_READ;
+       seqT0 = millis();
+       say("Vat o cam bien mau, dang doc mau...");
++      return;
++    }
++    if (now - seqLastPoll < SEQ_POLL_MS) return;
++    seqLastPoll = now;
++    int detected = objectUnderColor();
++    if (detected == INVALID_READING) { seqAbort("Loi xung cam bien mau"); return; }
++    if (detected) {
++      seqState = SEQ_CENTER;
++      seqT0 = millis();
+     }
+   }
+   else if (seqState == SEQ_READ) {
+     if (now - seqT0 < COLOR_SETTLE_MS) return;
+     lastColor = sampleColorName();
+-    seqState = SEQ_TO_PICK;
++    if (!lastColor.length()) { seqAbort("Loi xung cam bien mau"); return; }
++    if (testOneColor) {
++      seqState = SEQ_IDLE;
++      say("Thu xong, bang tai da dung. Mau: " + lastColor);
++      return;
++    }
++    String key = colorKey(lastColor);
++    if (key == "nen") seqState = SEQ_TO_COLOR;
++    else seqState = binIndexOf(key) >= 0 ? SEQ_TO_PICK : SEQ_PASS;
+     seqT0 = millis();
+     seqPhotoSince = 0;
+     beltSet(true);
+-    say("Mau: " + lastColor + " -> bang tai chay toi vi tri gap");
++    if (seqState == SEQ_TO_COLOR) say("Chi thay nen, cho vat tiep theo");
++    else say("Mau: " + lastColor + (seqState == SEQ_TO_PICK ? " -> toi vi tri gap" : " -> cho qua"));
++  }
++  else if (seqState == SEQ_PASS_CLEAR) {
++    if (photoStableSeq(false)) {
++      seqState = SEQ_TO_COLOR;
++      seqT0 = now;
++      seqLastPoll = 0;
++      say("Da cho qua, cho vat tiep theo");
++    } else if (now - seqT0 > SEQ_TIMEOUT_MS) seqAbort("Cam bien quang bi che qua lau");
+   }
+-  else {  // SEQ_TO_PICK
++  else if (seqState == SEQ_TO_PICK || seqState == SEQ_PASS) {
+     if (photoStableSeq()) {
++      if (seqState == SEQ_PASS) {
++        seqState = SEQ_PASS_CLEAR;
++        seqT0 = now;
++        return;
++      }
+       beltSet(false);
+       say("Vat toi vi tri gap. Mau: " + lastColor);
+-      pickAndSort();                               // gap, tha, ve DH, roi chay tiep
++      pickAndSort();
+       return;
+     }
+     if (now - seqT0 > SEQ_TIMEOUT_MS) seqAbort("Qua thoi gian: vat chua toi cam bien quang");
+@@ -866,10 +937,13 @@ void seqUpdate() {
+ String seqBase() {
+   switch (seqState) {
+     case SEQ_PICK:     return "Cánh tay đang gắp và phân loại...";
+-    case SEQ_TO_COLOR: return "Băng tải chạy tới cảm biến màu...";
++    case SEQ_CENTER:
++    case SEQ_TO_COLOR: return testOneColor ? "Đang thử một vật, không gắp..." : "Băng tải chạy tới cảm biến màu...";
+     case SEQ_READ:     return "Đang đọc màu...";
++    case SEQ_PASS:
++    case SEQ_PASS_CLEAR: return "Cho vật đi qua, không gắp...";
+     case SEQ_TO_PICK:  return "Băng tải chạy tới vị trí gắp...";
+-    default:           return "Sẵn sàng";
++    default:           return beltOn ? "Chạy tay, không đọc màu" : "Sẵn sàng";
+   }
+ }
+ 
+@@ -925,8 +999,11 @@ void lcdRefresh() {
+   String c = colorKey(lastColor);
+   String l1, l2;
+   switch (seqState) {
++    case SEQ_CENTER:
+     case SEQ_TO_COLOR: l1 = "Toi cam bien mau"; break;
+     case SEQ_READ:     l1 = "Doc mau...";        break;
++    case SEQ_PASS:
++    case SEQ_PASS_CLEAR: l1 = "Cho vat di qua"; break;
+     case SEQ_TO_PICK:  l1 = "Toi diem gap";      break;
+     case SEQ_PICK:     l1 = "Gap/phan loai";     break;
+     default:           l1 = "San sang SL:" + String(seqCount); break;
+@@ -962,9 +1039,10 @@ void printHelp() {
+   Serial.println("  y q    : bang tai chay / dung   j : doc cam bien quang");
+   Serial.println("  A      : bat/tat tu dung bang tai khi cam bien thay vat");
+   Serial.println("  S      : BAT DAU chu trinh (bang tai -> doc mau -> toi vi tri gap)");
+-  Serial.println("  N      : luu nen cam bien mau (bang tai trong, chi khi chua co ML)");
++  Serial.println("  B      : chay bang tai, dung doc 1 vat, khong gap");
++  Serial.println("  N      : do lai Clear khi bang tai dung va trong");
+   Serial.println("  T      : liet ke vi tri da day");
+-  Serial.println("  T ten  : luu vi tri HIEN TAI (ten: pick, do, xanhla, xanhduong, vang, khac)");
++  Serial.println("  T ten  : luu vi tri HIEN TAI (ten: pick, do, xanhla, xanhduong, vang, cam)");
+   Serial.println("LENH CO THAM SO (Enter de gui)");
+   Serial.println("  J q1 q2 q3 [g]  : chay toi goc (do), g = goc gap tuy chon");
+   Serial.println("  X x y z         : chay toi toa do (mm)");
+@@ -1025,6 +1103,7 @@ void handleCmd(char c) {
+     case 'y': seqState = SEQ_IDLE; beltSet(true);  break;   // chay tay, huy chu trinh
+     case 'q': seqState = SEQ_IDLE; beltSet(false); break;   // dung, huy chu trinh
+     case 'S': seqStart();       break;
++    case 'B': seqStart(true);   break;
+     case 'N': captureBase();    break;
+     case 'T': listPoses();      break;
+     case 'j': printPhoto();     break;
+@@ -1099,15 +1178,18 @@ input{width:27%;padding:12px 4px;margin:3px 1%;font-size:17px;text-align:center;
+ <h2>Robot 3 bậc</h2>
+ 
+ <h3>Chu trình tự động</h3>
++<div>Cho vật màu lạ hoặc chưa chắc chắn đi qua điểm gắp.</div>
++<div id="camStatus"></div>
+ <button class="f" style="background:#2e7d32;color:#fff;font-weight:bold" onclick="s('S')">▶ BẮT ĐẦU</button>
+ <button class="w" onclick="s('q')">■ Dừng</button><button class="w" onclick="s('N')">Lưu nền (băng tải trống)</button>
++<button class="f" onclick="s('B')">Chạy thử 1 vật · Dừng đọc màu, không gắp</button>
+ <div id="seq" style="margin-top:8px;font-size:16px;font-weight:bold">Sẵn sàng</div>
+ <div style="margin-top:6px;font-size:16px">Màu vật: <span id="clr">-</span>
+ <span id="sw" style="display:inline-block;width:22px;height:22px;border-radius:50%;border:1px solid #888;vertical-align:middle;margin-left:6px"></span></div>
+ 
+ <h3>Dạy vị trí (jog robot tới nơi cần rồi bấm lưu)</h3>
+ <button onclick="t('pick')">Lưu điểm gắp</button><button onclick="t('do')">Lưu ô Đỏ</button><button onclick="t('xanhla')">Lưu ô Xanh lá</button>
+-<button onclick="t('xanhduong')">Lưu ô Xanh dương</button><button onclick="t('vang')">Lưu ô Vàng</button><button onclick="t('khac')">Lưu ô Khác</button>
++<button onclick="t('xanhduong')">Lưu ô Xanh dương</button><button onclick="t('vang')">Lưu ô Vàng</button><button onclick="t('cam')">Lưu ô Cam</button>
+ <button class="f" onclick="s('T')">Xem vị trí đã lưu</button>
+ 
+ <h3>Nhập góc (độ)</h3>
+@@ -1144,7 +1226,7 @@ input{width:27%;padding:12px 4px;margin:3px 1%;font-size:17px;text-align:center;
+ <button class="f" onclick="s('u')">Chỉnh đen</button>
+ 
+ <h3>Băng tải / Cảm biến quang</h3>
+-<button onclick="s('y')">Chạy</button><button onclick="s('q')">Dừng</button><button onclick="s('j')">Đọc cảm biến</button>
++<button onclick="s('y')">Chạy tay</button><button onclick="s('q')">Dừng</button><button onclick="s('j')">Đọc cảm biến</button>
+ <button class="f" onclick="s('A')">Bật/tắt tự dừng khi có vật</button>
+ 
+ <h3>Tốc độ / Driver</h3>
+@@ -1167,6 +1249,7 @@ function upd(){
+     document.getElementById('msg').innerText=j.msg;
+     document.getElementById('seq').innerText=j.seq;
+     document.getElementById('clr').innerText=j.color;
++    document.getElementById('camStatus').innerText=j.camStatus;
+     let k=(j.color||'').split('(')[0].trim().toLowerCase().replace(/\s/g,'');
+     let m={do:'#e53935',cam:'#fb8c00',vang:'#fdd835',xanhla:'#43a047',xanhduong:'#1e88e5',tim:'#8e24aa',trang:'#fff',den:'#000',xam:'#9e9e9e'};
+     document.getElementById('sw').style.background=m[k]||'transparent';
+@@ -1196,8 +1279,12 @@ void handleStatus() {
+   char b[160];
+   snprintf(b, sizeof(b), "q1=%.1f q2=%.1f q3=%.1f | X=%.0f Y=%.0f Z=%.0f | gap=%d",
+            posDeg[0], posDeg[1], posDeg[2], x, y, z, gripAngle);
++  const char* camStatus = !HAVE_MODEL ? "Đang dùng ngưỡng HSV." :
++                          !camTrained ? "Mô hình chưa học màu cam." :
++                          !binPose[4].set ? "Cần dạy vị trí ô Cam." : "Đã học màu cam và lưu ô Cam.";
+   String j = "{\"pos\":\"" + jsonEscape(b) + "\",\"msg\":\"" + jsonEscape(lastMsg) +
+-             "\",\"seq\":\"" + jsonEscape(seqText()) + "\",\"color\":\"" + jsonEscape(lastColor) + "\"}";
++             "\",\"seq\":\"" + jsonEscape(seqText()) + "\",\"color\":\"" + jsonEscape(lastColor) +
++             "\",\"camStatus\":\"" + camStatus + "\"}";
+   server.send(200, "application/json", j);
+ }
+ 
+@@ -1286,7 +1373,10 @@ void setup() {
+   beltInit();                                   // cau hinh chan, relay TAT
+   loadPoses();                                  // doc vi tri da day tu flash
+ #if HAVE_MODEL
+-  for (int i = 0; i < NCLS; i++) if (strcmp(CLS_NAME[i], "nen") == 0) nenIdx = i;
++  for (int i = 0; i < NCLS; i++) {
++    if (strcmp(CLS_NAME[i], "nen") == 0) nenIdx = i;
++    if (strcmp(CLS_NAME[i], "cam") == 0) camTrained = true;
++  }
+ #endif
+   if (BELT_START_ON) beltSet(true);             // khoi dong: bang tai CHAY, se dung khi cam bien co vat
+ 
+@@ -1314,6 +1404,7 @@ void setup() {
+   printSpeed();
+ #if HAVE_MODEL
+   Serial.printf("Mo hinh ML: %d lop\n", NCLS);
++  if (!camTrained) Serial.println("Chua co mau cam trong mo hinh. Thu mau cam va huan luyen lai.");
+ #else
+   Serial.println("Mo hinh ML: chua co (dung lenh r de doc mau theo nguong)");
+ #endif
+@@ -1347,4 +1438,4 @@ void loop() {
+     if (c == '\n') { handleLine(serialLine); serialLine = ""; }
+     else if (c != '\r' && serialLine.length() < 80) serialLine += c;
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/test/test_color_gate.py b/test/test_color_gate.py
+new file mode 100644
+index 0000000..661ff08
+--- /dev/null
++++ b/test/test_color_gate.py
+@@ -0,0 +1,47 @@
++"""Run from the project root with python -m unittest discover -s test."""
++from pathlib import Path
++import unittest
++
++import numpy as np
++import pandas as pd
++from sklearn.neighbors import KNeighborsClassifier
++from sklearn.preprocessing import StandardScaler
++
++from ml.train import CLEAR_MARGIN, K, RADIUS, RGB, accept_color, split
++
++
++class ColorGateTest(unittest.TestCase):
++    def test_red_yellow_and_unknown(self):
++        path = Path(__file__).resolve().parents[1] / "ml" / "data.csv"
++        df = pd.read_csv(path, header=None, names=["label", *RGB, "c"])
++        # Replay the four-color configuration that produced the COM6 measurements.
++        df = df[df.label.isin(RADIUS)].groupby("label").head(300).reset_index(drop=True)
++        train = df[split(df) == "train"]
++        classes, y = np.unique(train.label, return_inverse=True)
++        nen = list(classes).index("nen")
++        clear = train.c[y != nen]
++        bounds = (clear.min() - CLEAR_MARGIN, clear.max() + CLEAR_MARGIN)
++        inv = 1.0 / train[RGB].to_numpy()
++        scaler = StandardScaler()
++        z = scaler.fit_transform(inv / inv.sum(axis=1, keepdims=True))
++        knn = KNeighborsClassifier(n_neighbors=K).fit(z, y)
++        # COM6 yellow at the leading edge (mixed with belt), then centered.
++        raw = np.array([[348, 453, 488, 133], [274, 357, 425, 109], [274, 357, 423, 110],
++                        [332, 522, 463, 136], [332, 521, 462, 136], [332, 521, 463, 136],
++                        [350, 350, 350, 120], [389, 410, 344, 126], [332, 522, 463, 50]])
++        inv = 1.0 / raw[:, :3]
++        query = scaler.transform(inv / inv.sum(axis=1, keepdims=True))
++        pred = knn.predict(query)
++        dist, idx = knn.kneighbors(query)
++        keep = accept_color(query, z, y, pred, dist[:, -1], (y[idx] == pred[:, None]).all(axis=1),
++                            np.array([RADIUS[c] for c in classes]), raw[:, 3], bounds, nen)
++        self.assertEqual(np.where(keep, classes[pred], "-").tolist(),
++                         ["-", "vang", "vang", "do", "do", "do", "-", "-", "-"])
++
++    def test_ambiguous_match_rejected_even_if_all_five_agree(self):
++        train = np.array([[0.0]] * K + [[0.5]])
++        y = np.array([0] * K + [1])
++        keep = accept_color(np.array([[0.20], [0.10]]), train, y, np.array([0, 0]),
++                            np.array([0.20, 0.10]), np.array([True, True]), np.array([0.35, 0.35]),
++                            np.array([136, 136]), (101, 152), 2)
++        self.assertEqual(keep.tolist(), [False, True])

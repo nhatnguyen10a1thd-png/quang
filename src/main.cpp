@@ -47,7 +47,7 @@ const uint8_t PIN_S2 = 11, PIN_S3 = 12, PIN_COLOR = 13;
 // Gia tri tho (us): cang sang cang NHO. Hieu chuan bang lenh w / u
 float calW[3] = {50, 50, 50};      // R G B khi nhin giay trang
 float calK[3] = {400, 400, 400};   // R G B khi nhin nen den
-const float ML_MIN_CONF = 0.99f;    // duoi nguong nay -> "KHONG CHAC"
+
 // ---------------- BĂNG TẢI (RELAY) + CẢM BIẾN QUANG NPN ----------------
 // Relay IN -> GPIO14 (VCC relay 5V, GND chung). Cam bien NPN: OUT -> GPIO21, GND chung.
 const uint8_t PIN_RELAY = 14, PIN_PHOTO = 21;
@@ -63,12 +63,12 @@ unsigned long photoSince = 0, stopAt = 0;
 
 // ---------------- CHU TRÌNH TỰ ĐỘNG ----------------
 // Bam BAT DAU: bang tai chay -> vat toi cam bien mau (dung, doc mau)
-//              -> bang tai chay tiep -> vat toi cam bien quang (dung tai vi tri gap)
+//              -> toi cam bien quang: gap mau da nhan, cho mau la di qua
 const unsigned long SEQ_TIMEOUT_MS  = 30000;  // qua thoi gian nay ma chua thay vat -> huy
-const unsigned long SEQ_POLL_MS     = 80;     // chu ky kiem tra vat duoi cam bien mau
+const unsigned long SEQ_POLL_MS     = 20;     // chi doc Clear khi bang tai dang chay
+const unsigned long COLOR_ADVANCE_MS = 80;    // tu mep vat den vung doc, can chinh theo toc do bang tai
 const unsigned long COLOR_SETTLE_MS = 400;    // cho vat dung han roi moi doc mau
-const float OBJ_RATIO_LOW = 0.75f, OBJ_RATIO_HIGH = 1.33f;  // nguong phat hien vat (khi khong co ML)
-enum SeqState { SEQ_IDLE, SEQ_TO_COLOR, SEQ_READ, SEQ_TO_PICK, SEQ_PICK };
+enum SeqState { SEQ_IDLE, SEQ_TO_COLOR, SEQ_CENTER, SEQ_READ, SEQ_TO_PICK, SEQ_PASS, SEQ_PASS_CLEAR, SEQ_PICK };
 bool armBusy = false;          // true khi canh tay dang gap/phan loai (chi nhan lenh q)
 int  seqCount = 0;             // so vat da phan loai
 
@@ -76,7 +76,7 @@ int  seqCount = 0;             // so vat da phan loai
 const float Z_LIFT    = 60;    // mm: nang len cao hon diem gap/tha truoc khi di chuyen
 const int   GRIP_HOLD = 15;    // goc gap khi kep vat (CHINH theo be rong vat, 0 = khep hoan toan)
 const int   NBIN = 5;
-const char* BIN_NAME[NBIN] = {"do", "xanhla", "xanhduong", "vang", "khac"};  // "khac" = mau la / khong chac
+const char* BIN_NAME[NBIN] = {"do", "xanhla", "xanhduong", "vang", "cam"};
 struct Pose { float q[3]; bool set; };
 Pose posePick;                 // vi tri gap tren bang tai (cho cam bien quang)
 Pose binPose[NBIN];            // vi tri tha cho tung mau
@@ -94,10 +94,17 @@ unsigned long lcdLast = 0, lcdHoldUntil = 0;
 
 void lcdRefresh();                 // khai bao truoc (PlatformIO khong tu tao prototype)
 SeqState seqState = SEQ_IDLE;
+bool testOneColor = false;  // dung sau khi doc mau, khong di chuyen tay may
 unsigned long seqT0 = 0, seqPhotoSince = 0, seqLastPoll = 0;
 String lastColor = "-";
-float baseClear = 0;     // gia tri kenh Clear khi bang tai trong (chi dung khi khong co ML)
+#if HAVE_MODEL
+float baseClear = CLEAR_BACKGROUND;  // trung vi nen train, lenh N do lai theo bang tai that
+#else
+const float OBJ_CLEAR_DELTA = 0.08f;
+float baseClear = 0;
+#endif
 int nenIdx = -1;         // chi so lop "nen" trong mo hinh ML (-1 neu khong co)
+bool camTrained = false;
 
 // ---------------- CẤU HÌNH ĐỘNG CƠ ----------------
 const bool  LIM_ACTIVE   = LOW;
@@ -437,7 +444,7 @@ uint32_t readChannel(bool s2, bool s3) {
   uint32_t sum = 0;
   for (uint8_t k = 0; k < 5; k++) {
     uint32_t t = pulseIn(PIN_COLOR, LOW, 30000);
-    if (t == 0) t = 30000;
+    if (t == 0) return 30000;  // khong tron xung timeout vao trung binh
     sum += t;
   }
   uint32_t v = sum / 5;
@@ -516,31 +523,61 @@ void collectData(const char* label, int n) {
 }
 
 // --- Suy luan ML ---
-#if HAVE_MODEL
-// PHAI giong het ham features() trong train.py
-int predictColor(const uint32_t raw[4], float &conf) {
-  float f[4] = {
-    (float)raw[3] / raw[0],
-    (float)raw[3] / raw[1],
-    (float)raw[3] / raw[2],
-    logf((float)raw[3])
-  };
-  for (int i = 0; i < 4; i++) f[i] = (f[i] - MEAN[i]) / SCALE[i];
+// Nguong tren khoang cach toi lang gieng thu K, khong phai xac suat.
+constexpr int UNKNOWN_COLOR = -1, INVALID_READING = -2;
 
-  float z[NCLS], zmax = -1e30f;
-  for (int c = 0; c < NCLS; c++) {
-    z[c] = BIAS[c];
-    for (int i = 0; i < 4; i++) z[c] += W[c][i] * f[i];
-    if (z[c] > zmax) zmax = z[c];
+bool clearDetectsObject(uint32_t clear) {
+  return fabsf((float)clear - baseClear) >= OBJ_CLEAR_DELTA * baseClear;
+}
+
+#if HAVE_MODEL
+int predictColor(const uint32_t raw[4]) {
+  for (int j = 0; j < 4; j++)
+    if (!raw[j] || raw[j] >= 30000) return INVALID_READING;
+  if (!clearDetectsObject(raw[3])) return nenIdx;
+
+  float z[3] = {1.0f / raw[0], 1.0f / raw[1], 1.0f / raw[2]};
+  float total = z[0] + z[1] + z[2];
+  for (int j = 0; j < 3; j++) z[j] = (z[j] / total - MEAN[j]) / SCALE[j];
+
+  float dist[KNN_K];
+  float nearest[NCLS];
+  for (int c = 0; c < NCLS; c++) nearest[c] = 1e30f;
+  int label[KNN_K];
+  for (int i = 0; i < KNN_K; i++) {
+    dist[i] = 1e30f;
+    label[i] = UNKNOWN_COLOR;
   }
-  float sum = 0; int best = 0;
-  for (int c = 0; c < NCLS; c++) {
-    z[c] = expf(z[c] - zmax);
-    sum += z[c];
-    if (z[c] > z[best]) best = c;
+  for (const auto &point : POINTS) {
+    float d2 = 0;
+    for (int j = 0; j < 3; j++) {
+      float dx = z[j] - point.z[j];
+      d2 += dx * dx;
+    }
+    if (d2 < nearest[point.label]) nearest[point.label] = d2;
+    for (int n = 0; n < point.count && d2 < dist[KNN_K - 1]; n++) {
+      int i = KNN_K - 1;
+      while (i > 0 && d2 < dist[i - 1]) {
+        dist[i] = dist[i - 1];
+        label[i] = label[i - 1];
+        i--;
+      }
+      dist[i] = d2;
+      label[i] = point.label;
+    }
   }
-  conf = z[best] / sum;
-  return best;
+  int k = label[0];
+  for (int i = 1; i < KNN_K; i++) if (label[i] != k) return UNKNOWN_COLOR;
+  if (k < 0 || k == nenIdx || raw[3] < CLEAR_MIN || raw[3] > CLEAR_MAX) return UNKNOWN_COLOR;
+  float d5sq = dist[KNN_K - 1];
+  if (d5sq > MAX_DIST[k] * MAX_DIST[k]) return UNKNOWN_COLOR;
+  // Ngoai vung gan, yeu cau mau thang tach biet voi moi lop khac.
+  if (d5sq > CORE_DIST * CORE_DIST) {
+    for (int c = 0; c < NCLS; c++) {
+      if (c != k && d5sq > RIVAL_RATIO * RIVAL_RATIO * nearest[c]) return UNKNOWN_COLOR;
+    }
+  }
+  return k;
 }
 #endif
 
@@ -548,14 +585,10 @@ void readColorML() {
 #if HAVE_MODEL
   uint32_t raw[4];
   readRaw4(raw);
-  float conf;
-  int k = predictColor(raw, conf);
-  char b[96];
-  if (conf < ML_MIN_CONF)
-    snprintf(b, sizeof(b), "Mau: KHONG CHAC (gan nhat %s, %.0f%%)", CLS_NAME[k], conf * 100);
-  else
-    snprintf(b, sizeof(b), "Mau ML: %s (%.0f%%)", CLS_NAME[k], conf * 100);
-  say(b);
+  int k = predictColor(raw);
+  if (k == INVALID_READING) say("Loi xung cam bien mau");
+  else if (k == UNKNOWN_COLOR) say("Mau la / khong chac -> cho qua");
+  else say(String("Mau ML: ") + CLS_NAME[k] + " | Clear=" + String(raw[3]) + " nen=" + String(baseClear, 1));
 #else
   say("Chua co color_model.h, hay chay train.py roi dat file vao thu muc sketch");
 #endif
@@ -621,40 +654,29 @@ void beltUpdate() {
 // ====================================================================
 //  CHU TRÌNH TỰ ĐỘNG: BĂNG TẢI -> CẢM BIẾN MÀU -> VỊ TRÍ GẮP
 // ====================================================================
-bool usingML() {
-#if HAVE_MODEL
-  return nenIdx >= 0;
-#else
-  return false;
-#endif
-}
-
-void captureBase() {
+bool captureBase() {
+  if (beltOn || seqState != SEQ_IDLE) { say("Dung bang tai va lay vat ra truoc khi luu nen"); return false; }
   float sum = 0;
-  for (int i = 0; i < 5; i++) sum += readChannel(HIGH, LOW);   // kenh clear
+  for (int i = 0; i < 5; i++) {
+    uint32_t c = readChannel(HIGH, LOW);
+    if (!c || c >= 30000) { say("Loi xung Clear, giu nguyen nen"); return false; }
+    sum += c;
+  }
   baseClear = sum / 5.0f;
   char b[64];
   snprintf(b, sizeof(b), "Da luu nen (bang tai trong): clear=%.0f", baseClear);
   say(b);
+  return true;
 }
 
-// Co vat duoi cam bien mau khong?
-bool objectUnderColor() {
-#if HAVE_MODEL
-  if (nenIdx >= 0) {
-    uint32_t raw[4];
-    readRaw4(raw);
-    float conf;
-    int k = predictColor(raw, conf);
-    return k != nenIdx;                             // khac "nen" = co vat
-  }
-#endif
-  float c = (float)readChannel(HIGH, LOW);
-  float ratio = c / baseClear;
-  return ratio < OBJ_RATIO_LOW || ratio > OBJ_RATIO_HIGH;
+// KNN co the tu choi nen khi anh sang thay doi. Chi dung Clear de kich dung.
+int objectUnderColor() {
+  uint32_t c = readChannel(HIGH, LOW);
+  if (!c || c >= 30000 || baseClear <= 0) return INVALID_READING;
+  return clearDetectsObject(c);
 }
 
-// Doc 5 mau, bo phieu lay ket qua pho bien nhat
+// Chi chap nhan khi it nhat 4/5 lan do doc cung mot nhan.
 String sampleColorName() {
   const int N = 5;
   String names[N];
@@ -662,12 +684,13 @@ String sampleColorName() {
     uint32_t raw[4];
     readRaw4(raw);
 #if HAVE_MODEL
-    float conf;
-    int k = predictColor(raw, conf);
-    names[i] = (conf < ML_MIN_CONF) ? String("KHONG CHAC") : String(CLS_NAME[k]);
+    int k = predictColor(raw);
+    if (k == INVALID_READING) return "";
+    names[i] = k < 0 ? "KHONG CHAC" : CLS_NAME[k];
 #else
     float n[3];
     for (uint8_t j = 0; j < 3; j++) {
+      if (raw[j] >= 30000) return "";
       float span = calK[j] - calW[j];
       if (span < 1) span = 1;
       n[j] = constrain((calK[j] - (float)raw[j]) / span, 0.0f, 1.0f);
@@ -675,18 +698,17 @@ String sampleColorName() {
     names[i] = classify(n[0], n[1], n[2]);
 #endif
   }
-  int bestVotes = 0, bestIdx = 0;
   for (int i = 0; i < N; i++) {
-    int v = 0;
-    for (int j = 0; j < N; j++) if (names[i] == names[j]) v++;
-    if (v > bestVotes) { bestVotes = v; bestIdx = i; }
+    int votes = 0;
+    for (int j = 0; j < N; j++) if (names[i] == names[j]) votes++;
+    if (votes >= 4) return names[i] + " (" + String(votes) + "/5)";
   }
-  return names[bestIdx] + " (" + String(bestVotes) + "/" + String(N) + ")";
+  return "KHONG CHAC";
 }
 
 // Vat o cam bien quang on dinh du PHOTO_DEBOUNCE_MS
-bool photoStableSeq() {
-  if (objectRaw()) {
+bool photoStableSeq(bool active = true) {
+  if (objectRaw() == active) {
     if (seqPhotoSince == 0) seqPhotoSince = millis();
     else if (millis() - seqPhotoSince >= PHOTO_DEBOUNCE_MS) { seqPhotoSince = 0; return true; }
   } else {
@@ -705,14 +727,19 @@ void seqAbort(const char* why) {
 void savePoses() {
   if (!prefs.begin("robot", false)) return;
   prefs.putBytes("pick", &posePick, sizeof(posePick));
-  prefs.putBytes("bins", binPose, sizeof(binPose));
+  prefs.putBytes("binsV2", binPose, sizeof(binPose));
   prefs.end();
 }
 
 void loadPoses() {
   if (!prefs.begin("robot", true)) return;
   if (prefs.getBytesLength("pick") == sizeof(posePick)) prefs.getBytes("pick", &posePick, sizeof(posePick));
-  if (prefs.getBytesLength("bins") == sizeof(binPose))  prefs.getBytes("bins", binPose, sizeof(binPose));
+  if (prefs.getBytesLength("binsV2") == sizeof(binPose)) {
+    prefs.getBytes("binsV2", binPose, sizeof(binPose));
+  } else if (prefs.getBytesLength("bins") == sizeof(binPose)) {
+    prefs.getBytes("bins", binPose, sizeof(binPose));
+    binPose[4] = Pose{};  // Vi tri "khac" cu khong phai o cam.
+  }
   prefs.end();
 }
 
@@ -722,7 +749,7 @@ void teachPose(String n) {
   Pose* p = nullptr;
   if (n == "pick" || n == "gap") p = &posePick;
   else for (int i = 0; i < NBIN; i++) if (n == BIN_NAME[i]) p = &binPose[i];
-  if (!p) { say("Ten sai. Dung: pick, do, xanhla, xanhduong, vang, khac"); return; }
+  if (!p) { say("Ten sai. Dung: pick, do, xanhla, xanhduong, vang, cam"); return; }
   if (!allHomed()) { say("Chua home du 3 khop, khong the luu vi tri"); return; }
   for (int i = 0; i < 3; i++) p->q[i] = posDeg[i];
   p->set = true;
@@ -755,8 +782,8 @@ String colorKey(String k) {
 }
 
 int binIndexOf(const String &k) {
-  for (int i = 0; i < NBIN - 1; i++) if (k == BIN_NAME[i]) return i;
-  return NBIN - 1;                                   // khong khop -> "khac"
+  for (int i = 0; i < NBIN; i++) if (k == BIN_NAME[i]) return i;
+  return -1;  // khong tu dong gap mau khac
 }
 
 bool moveToPose(const float q[3]) { return moveToAngles(q[0], q[1], q[2]); }
@@ -774,6 +801,7 @@ void seqFail(const char* why) { armBusy = false; seqAbort(why); }
 
 void pickAndSort() {
   int bi = binIndexOf(colorKey(lastColor));
+  if (bi < 0) { seqAbort("Mau khong hop le, khong gap"); return; }
   if (!posePick.set) { seqAbort("Chua day vi tri gap: jog robot toi vat roi gui T pick"); return; }
   if (!binPose[bi].set) {
     String m = String("Chua day vi tri tha cho mau '") + BIN_NAME[bi] + "' (gui T " + BIN_NAME[bi] + ")";
@@ -809,54 +837,97 @@ void pickAndSort() {
   say(String("Phan loai xong (") + String(seqCount) + "), ve DH, bang tai chay tiep");
 }
 
-void seqStart() {
+void seqStart(bool testOnly = false) {
   if (seqState != SEQ_IDLE) { say("Chu trinh dang chay"); return; }
+  if (testOnly && beltOn) { say("Dung bang tai truoc khi thu mau"); return; }
   if (objectRaw()) { say("Co vat o cam bien quang, hay lay vat ra truoc"); return; }
-  if (!allHomed()) { say("Chua home du 3 khop, bam Home ca 3 truoc"); return; }
-  if (!posePick.set) { say("Chua day vi tri gap: jog robot toi vat roi gui T pick (hoac nut Luu diem gap)"); return; }
-  if (!usingML() && baseClear <= 0) captureBase(); // dam bao bang tai dang trong
+  if (!testOnly && !allHomed()) { say("Chua home du 3 khop, bam Home ca 3 truoc"); return; }
+  if (!testOnly && !posePick.set) { say("Chua day vi tri gap: jog robot toi vat roi gui T pick (hoac nut Luu diem gap)"); return; }
+  if (baseClear <= 0 && !captureBase()) return;
+  testOneColor = testOnly;
   lastColor = "-";
-  seqCount = 0;
-  goDH();                                          // canh tay ve DH cho
+  if (!testOnly) {
+    seqCount = 0;
+    goDH();
+  }
   seqPhotoSince = 0;
   seqLastPoll = 0;
   seqState = SEQ_TO_COLOR;
   seqT0 = millis();
   beltSet(true);
-  say("BAT DAU: bang tai chay toi cam bien mau");
+  say(testOnly ? "THU: dung sau 1 vat, khong gap" : "BAT DAU: bang tai chay toi cam bien mau");
 }
 
 // Goi lien tuc trong loop(), khong chan (tru luc doc mau ~vai tram ms)
 void seqUpdate() {
-  if (seqState == SEQ_IDLE) return;
+  if (seqState == SEQ_IDLE || seqState == SEQ_PICK) return;
   unsigned long now = millis();
 
-  if (seqState == SEQ_TO_COLOR) {
-    if (photoStableSeq()) { seqAbort("Vat toi cam bien quang ma chua doc mau, kiem tra vi tri cam bien mau"); return; }
+  if (seqState == SEQ_TO_COLOR || seqState == SEQ_CENTER) {
+    // Vat co the giong nen den muc TCS3200 khong phat hien.
+    if (photoStableSeq()) {
+      lastColor = "CHUA DOC";
+      if (testOneColor) { seqAbort("Thu: vat da toi cam bien quang, chua doc duoc mau"); return; }
+      seqState = SEQ_PASS_CLEAR;
+      seqT0 = now;
+      say("Vat chua doc duoc mau -> cho qua");
+      return;
+    }
     if (now - seqT0 > SEQ_TIMEOUT_MS) { seqAbort("Qua thoi gian: khong thay vat o cam bien mau"); return; }
-    if (now - seqLastPoll < SEQ_POLL_MS) return;
-    seqLastPoll = now;
-    if (objectUnderColor()) {
+    if (seqPhotoSince) return;
+    if (seqState == SEQ_CENTER) {
+      if (now - seqT0 < COLOR_ADVANCE_MS) return;
       beltSet(false);
       seqState = SEQ_READ;
       seqT0 = millis();
       say("Vat o cam bien mau, dang doc mau...");
+      return;
+    }
+    if (now - seqLastPoll < SEQ_POLL_MS) return;
+    seqLastPoll = now;
+    int detected = objectUnderColor();
+    if (detected == INVALID_READING) { seqAbort("Loi xung cam bien mau"); return; }
+    if (detected) {
+      seqState = SEQ_CENTER;
+      seqT0 = millis();
     }
   }
   else if (seqState == SEQ_READ) {
     if (now - seqT0 < COLOR_SETTLE_MS) return;
     lastColor = sampleColorName();
-    seqState = SEQ_TO_PICK;
+    if (!lastColor.length()) { seqAbort("Loi xung cam bien mau"); return; }
+    if (testOneColor) {
+      seqState = SEQ_IDLE;
+      say("Thu xong, bang tai da dung. Mau: " + lastColor);
+      return;
+    }
+    String key = colorKey(lastColor);
+    if (key == "nen") seqState = SEQ_TO_COLOR;
+    else seqState = binIndexOf(key) >= 0 ? SEQ_TO_PICK : SEQ_PASS;
     seqT0 = millis();
     seqPhotoSince = 0;
     beltSet(true);
-    say("Mau: " + lastColor + " -> bang tai chay toi vi tri gap");
+    if (seqState == SEQ_TO_COLOR) say("Chi thay nen, cho vat tiep theo");
+    else say("Mau: " + lastColor + (seqState == SEQ_TO_PICK ? " -> toi vi tri gap" : " -> cho qua"));
   }
-  else {  // SEQ_TO_PICK
+  else if (seqState == SEQ_PASS_CLEAR) {
+    if (photoStableSeq(false)) {
+      seqState = SEQ_TO_COLOR;
+      seqT0 = now;
+      seqLastPoll = 0;
+      say("Da cho qua, cho vat tiep theo");
+    } else if (now - seqT0 > SEQ_TIMEOUT_MS) seqAbort("Cam bien quang bi che qua lau");
+  }
+  else if (seqState == SEQ_TO_PICK || seqState == SEQ_PASS) {
     if (photoStableSeq()) {
+      if (seqState == SEQ_PASS) {
+        seqState = SEQ_PASS_CLEAR;
+        seqT0 = now;
+        return;
+      }
       beltSet(false);
       say("Vat toi vi tri gap. Mau: " + lastColor);
-      pickAndSort();                               // gap, tha, ve DH, roi chay tiep
+      pickAndSort();
       return;
     }
     if (now - seqT0 > SEQ_TIMEOUT_MS) seqAbort("Qua thoi gian: vat chua toi cam bien quang");
@@ -866,10 +937,13 @@ void seqUpdate() {
 String seqBase() {
   switch (seqState) {
     case SEQ_PICK:     return "Cánh tay đang gắp và phân loại...";
-    case SEQ_TO_COLOR: return "Băng tải chạy tới cảm biến màu...";
+    case SEQ_CENTER:
+    case SEQ_TO_COLOR: return testOneColor ? "Đang thử một vật, không gắp..." : "Băng tải chạy tới cảm biến màu...";
     case SEQ_READ:     return "Đang đọc màu...";
+    case SEQ_PASS:
+    case SEQ_PASS_CLEAR: return "Cho vật đi qua, không gắp...";
     case SEQ_TO_PICK:  return "Băng tải chạy tới vị trí gắp...";
-    default:           return "Sẵn sàng";
+    default:           return beltOn ? "Chạy tay, không đọc màu" : "Sẵn sàng";
   }
 }
 
@@ -925,8 +999,11 @@ void lcdRefresh() {
   String c = colorKey(lastColor);
   String l1, l2;
   switch (seqState) {
+    case SEQ_CENTER:
     case SEQ_TO_COLOR: l1 = "Toi cam bien mau"; break;
     case SEQ_READ:     l1 = "Doc mau...";        break;
+    case SEQ_PASS:
+    case SEQ_PASS_CLEAR: l1 = "Cho vat di qua"; break;
     case SEQ_TO_PICK:  l1 = "Toi diem gap";      break;
     case SEQ_PICK:     l1 = "Gap/phan loai";     break;
     default:           l1 = "San sang SL:" + String(seqCount); break;
@@ -962,9 +1039,10 @@ void printHelp() {
   Serial.println("  y q    : bang tai chay / dung   j : doc cam bien quang");
   Serial.println("  A      : bat/tat tu dung bang tai khi cam bien thay vat");
   Serial.println("  S      : BAT DAU chu trinh (bang tai -> doc mau -> toi vi tri gap)");
-  Serial.println("  N      : luu nen cam bien mau (bang tai trong, chi khi chua co ML)");
+  Serial.println("  B      : chay bang tai, dung doc 1 vat, khong gap");
+  Serial.println("  N      : do lai Clear khi bang tai dung va trong");
   Serial.println("  T      : liet ke vi tri da day");
-  Serial.println("  T ten  : luu vi tri HIEN TAI (ten: pick, do, xanhla, xanhduong, vang, khac)");
+  Serial.println("  T ten  : luu vi tri HIEN TAI (ten: pick, do, xanhla, xanhduong, vang, cam)");
   Serial.println("LENH CO THAM SO (Enter de gui)");
   Serial.println("  J q1 q2 q3 [g]  : chay toi goc (do), g = goc gap tuy chon");
   Serial.println("  X x y z         : chay toi toa do (mm)");
@@ -1025,6 +1103,7 @@ void handleCmd(char c) {
     case 'y': seqState = SEQ_IDLE; beltSet(true);  break;   // chay tay, huy chu trinh
     case 'q': seqState = SEQ_IDLE; beltSet(false); break;   // dung, huy chu trinh
     case 'S': seqStart();       break;
+    case 'B': seqStart(true);   break;
     case 'N': captureBase();    break;
     case 'T': listPoses();      break;
     case 'j': printPhoto();     break;
@@ -1099,15 +1178,18 @@ input{width:27%;padding:12px 4px;margin:3px 1%;font-size:17px;text-align:center;
 <h2>Robot 3 bậc</h2>
 
 <h3>Chu trình tự động</h3>
+<div>Cho vật màu lạ hoặc chưa chắc chắn đi qua điểm gắp.</div>
+<div id="camStatus"></div>
 <button class="f" style="background:#2e7d32;color:#fff;font-weight:bold" onclick="s('S')">▶ BẮT ĐẦU</button>
 <button class="w" onclick="s('q')">■ Dừng</button><button class="w" onclick="s('N')">Lưu nền (băng tải trống)</button>
+<button class="f" onclick="s('B')">Chạy thử 1 vật · Dừng đọc màu, không gắp</button>
 <div id="seq" style="margin-top:8px;font-size:16px;font-weight:bold">Sẵn sàng</div>
 <div style="margin-top:6px;font-size:16px">Màu vật: <span id="clr">-</span>
 <span id="sw" style="display:inline-block;width:22px;height:22px;border-radius:50%;border:1px solid #888;vertical-align:middle;margin-left:6px"></span></div>
 
 <h3>Dạy vị trí (jog robot tới nơi cần rồi bấm lưu)</h3>
 <button onclick="t('pick')">Lưu điểm gắp</button><button onclick="t('do')">Lưu ô Đỏ</button><button onclick="t('xanhla')">Lưu ô Xanh lá</button>
-<button onclick="t('xanhduong')">Lưu ô Xanh dương</button><button onclick="t('vang')">Lưu ô Vàng</button><button onclick="t('khac')">Lưu ô Khác</button>
+<button onclick="t('xanhduong')">Lưu ô Xanh dương</button><button onclick="t('vang')">Lưu ô Vàng</button><button onclick="t('cam')">Lưu ô Cam</button>
 <button class="f" onclick="s('T')">Xem vị trí đã lưu</button>
 
 <h3>Nhập góc (độ)</h3>
@@ -1144,7 +1226,7 @@ input{width:27%;padding:12px 4px;margin:3px 1%;font-size:17px;text-align:center;
 <button class="f" onclick="s('u')">Chỉnh đen</button>
 
 <h3>Băng tải / Cảm biến quang</h3>
-<button onclick="s('y')">Chạy</button><button onclick="s('q')">Dừng</button><button onclick="s('j')">Đọc cảm biến</button>
+<button onclick="s('y')">Chạy tay</button><button onclick="s('q')">Dừng</button><button onclick="s('j')">Đọc cảm biến</button>
 <button class="f" onclick="s('A')">Bật/tắt tự dừng khi có vật</button>
 
 <h3>Tốc độ / Driver</h3>
@@ -1167,6 +1249,7 @@ function upd(){
     document.getElementById('msg').innerText=j.msg;
     document.getElementById('seq').innerText=j.seq;
     document.getElementById('clr').innerText=j.color;
+    document.getElementById('camStatus').innerText=j.camStatus;
     let k=(j.color||'').split('(')[0].trim().toLowerCase().replace(/\s/g,'');
     let m={do:'#e53935',cam:'#fb8c00',vang:'#fdd835',xanhla:'#43a047',xanhduong:'#1e88e5',tim:'#8e24aa',trang:'#fff',den:'#000',xam:'#9e9e9e'};
     document.getElementById('sw').style.background=m[k]||'transparent';
@@ -1196,8 +1279,12 @@ void handleStatus() {
   char b[160];
   snprintf(b, sizeof(b), "q1=%.1f q2=%.1f q3=%.1f | X=%.0f Y=%.0f Z=%.0f | gap=%d",
            posDeg[0], posDeg[1], posDeg[2], x, y, z, gripAngle);
+  const char* camStatus = !HAVE_MODEL ? "Đang dùng ngưỡng HSV." :
+                          !camTrained ? "Mô hình chưa học màu cam." :
+                          !binPose[4].set ? "Cần dạy vị trí ô Cam." : "Đã học màu cam và lưu ô Cam.";
   String j = "{\"pos\":\"" + jsonEscape(b) + "\",\"msg\":\"" + jsonEscape(lastMsg) +
-             "\",\"seq\":\"" + jsonEscape(seqText()) + "\",\"color\":\"" + jsonEscape(lastColor) + "\"}";
+             "\",\"seq\":\"" + jsonEscape(seqText()) + "\",\"color\":\"" + jsonEscape(lastColor) +
+             "\",\"camStatus\":\"" + camStatus + "\"}";
   server.send(200, "application/json", j);
 }
 
@@ -1286,7 +1373,10 @@ void setup() {
   beltInit();                                   // cau hinh chan, relay TAT
   loadPoses();                                  // doc vi tri da day tu flash
 #if HAVE_MODEL
-  for (int i = 0; i < NCLS; i++) if (strcmp(CLS_NAME[i], "nen") == 0) nenIdx = i;
+  for (int i = 0; i < NCLS; i++) {
+    if (strcmp(CLS_NAME[i], "nen") == 0) nenIdx = i;
+    if (strcmp(CLS_NAME[i], "cam") == 0) camTrained = true;
+  }
 #endif
   if (BELT_START_ON) beltSet(true);             // khoi dong: bang tai CHAY, se dung khi cam bien co vat
 
@@ -1314,6 +1404,7 @@ void setup() {
   printSpeed();
 #if HAVE_MODEL
   Serial.printf("Mo hinh ML: %d lop\n", NCLS);
+  if (!camTrained) Serial.println("Chua co mau cam trong mo hinh. Thu mau cam va huan luyen lai.");
 #else
   Serial.println("Mo hinh ML: chua co (dung lenh r de doc mau theo nguong)");
 #endif
